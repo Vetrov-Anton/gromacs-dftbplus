@@ -434,6 +434,35 @@ public:
     bool   computeVirial = false;
     matrix recipVirialCorrection = { { 0 } };
 
+    // The correction every n steps (GMX_QMMM_CORR_STRIDE = n, default 1 = every step).
+    //   The energy is split as E = W + C: W is the energy of the QM Hamiltonian (one SCC, the
+    //   gradient with the rules of the potential), C = E - W is the correction of
+    //   energy_correction() together with the response of the forces. Both W and C have exact
+    //   gradients, so the split is conservative and C can be applied as an impulse (r-RESPA):
+    //   F_W in every step, and n * F_C in the steps with step % n == 0.
+    //   A step that is not one of those but needs the energy or the virial computes C as
+    //   well, so that both belong to the full model, but integrates F_W only, which keeps the
+    //   schedule of the impulses.
+    int     corrStride       = 1;
+    // The MD step of the current force evaluation, set from do_force()
+    int64_t currentStep      = 0;
+    // Whether the current force evaluation needs the energy, set from do_force()
+    bool    stepNeedsEnergy  = false;
+    // Gradient to add on top of the forces of call_QMroutine() for the integration only (MD
+    //   units, same layout as those forces): (n - 1) * grad C in an impulse step, -grad C in
+    //   a step that computed C only for its energy or virial; empty otherwise. The virial is
+    //   built from the forces without it.
+    std::vector<gmx::RVec> correctionExtraGradient;
+    // Read GMX_QMMM_CORR_STRIDE and check that the run allows it; from the constructor
+    void init_correction_stride(const t_inputrec* ir);
+    //! Whether the correction C is computed in the current step
+    bool correctionThisStep() const
+    {
+        return corrStride == 1 || currentStep % corrStride == 0 || stepNeedsEnergy || computeVirial;
+    }
+    //! Whether the current step is an impulse step of the correction
+    bool correctionImpulseStep() const { return corrStride == 1 || currentStep % corrStride == 0; }
+
     // Add the fictitious point charges of the boundary scheme to the potential
     //   on the QM atoms (in e/nm, before the conversion to atomic units).
     void add_boundary_scheme_potential(int variant, real* pot);

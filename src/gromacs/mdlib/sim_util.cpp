@@ -1718,6 +1718,8 @@ void do_force(FILE*                               fplog,
     // update QMMMrec, if necessary
     if (fr->bQMMM)
     {
+        // the step decides whether the QM/MM boundary correction is due (GMX_QMMM_CORR_STRIDE)
+        fr->qr->currentStep = step;
         /* In case the neighborlist has been updated,
          * perform a new search for MM neighbors of QM atoms.
          */

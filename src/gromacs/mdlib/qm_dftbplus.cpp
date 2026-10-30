@@ -720,8 +720,38 @@ real call_dftbplus(QMMM_rec*         qr,
 
     rvec *partgrad;
     snew(partgrad, qm->nrQMatoms_get());
-    qr->gradient_QM_MM(cr, nrnb, wcycle, (qm->qmmm_variant_get() == eqmmmPME ? *qr->pmedata : nullptr),
-                   qm->qmmm_variant_get(), partgrad, MMgrad, MMgrad_full);
+
+    const int    variant = qm->qmmm_variant_get();
+    struct gmx_pme_t* const pmeOrNull = (variant == eqmmmPME) ? *qr->pmedata : nullptr;
+
+    /* GMX_QMMM_CORR_STRIDE: whether this step computes the correction of the QM/MM boundary
+     * (always with the default stride of 1). Without it, the energy and the forces are those of
+     * the QM Hamiltonian alone, W: the DFTB+ gradient and the electrostatic gradient with the
+     * rules of the potential, which is the exact gradient of W.
+     */
+    const bool fullStep = qr->correctionThisStep();
+    qr->correctionExtraGradient.clear();
+
+    if (fullStep)
+    {
+        qr->gradient_QM_MM(cr, nrnb, wcycle, pmeOrNull, variant, partgrad, MMgrad, MMgrad_full);
+    }
+    else
+    {
+        qr->gradient_QM_MM(cr, nrnb, wcycle, pmeOrNull, variant, partgrad, MMgrad, MMgrad_full, true);
+    }
+
+    /* The gradient of DFTB+ alone, kept for the split of the forces with a stride > 1:
+     * the response correction below adds to QMgrad[]. */
+    std::vector<gmx::RVec> QMgradDftb;
+    if (fullStep && qr->corrStride > 1)
+    {
+        QMgradDftb.resize(n);
+        for (int i = 0; i < n; i++)
+        {
+            QMgradDftb[i] = gmx::RVec(QMgrad[i][XX], QMgrad[i][YY], QMgrad[i][ZZ]);
+        }
+    }
 
     /* The energy of DFTB+ contains the QM--MM electrostatics of the QM Hamiltonian
      * (GMX_QMMM_POT_SCHEME), while the gradient above was built with the rules of
@@ -729,8 +759,6 @@ real call_dftbplus(QMMM_rec*         qr,
      * first by the second, so that the reported energy belongs to the reported forces. The
      * charges of the gradient are the ones update_gradient_charges() has just prepared.
      */
-    const int    variant = qm->qmmm_variant_get();
-    struct gmx_pme_t* const pmeOrNull = (variant == eqmmmPME) ? *qr->pmedata : nullptr;
 
     /* The interaction of the QM charges with their own periodic images.
      * The callback hands DFTB+ the image potential V_img in every SCC iteration, and DFTB+
@@ -750,32 +778,96 @@ real call_dftbplus(QMMM_rec*         qr,
         QMener -= 0.5 * eImage;
     }
 
-    std::vector<double> dV;
-    const double        eCorr = qr->energy_correction(cr, nrnb, wcycle, pmeOrNull, variant,
-                                               qr->responseCorrection ? &dV : nullptr);
-    QMener += eCorr;
-    if (f_energy_corr && step % output_freq_energy_corr == 0)
+    if (fullStep)
     {
-        fprintf(f_energy_corr, "%10d %20.10f %20.10f\n", step,
-                (eCorr - 0.5 * eImage) * HARTREE2KJ * AVOGADRO, QMener * HARTREE2KJ * AVOGADRO);
-        fflush(f_energy_corr);
+        std::vector<double> dV;
+        const double        eCorr = qr->energy_correction(cr, nrnb, wcycle, pmeOrNull, variant,
+                                                   qr->responseCorrection ? &dV : nullptr);
+        QMener += eCorr;
+        if (f_energy_corr && step % output_freq_energy_corr == 0)
+        {
+            fprintf(f_energy_corr, "%10d %20.10f %20.10f\n", step,
+                    (eCorr - 0.5 * eImage) * HARTREE2KJ * AVOGADRO, QMener * HARTREE2KJ * AVOGADRO);
+            fflush(f_energy_corr);
+        }
+
+        /* The forces get the response of the charges to the difference of the two potentials,
+         * which is the only term of the gradient of the energy above that nothing else covers.
+         * Nothing to do when the two sets of rules coincide: dV is then zero to round-off.
+         */
+        if (qr->responseCorrection && !dV.empty())
+        {
+            double maxdV = 0.;
+            for (double v : dV)
+            {
+                maxdV = std::max(maxdV, std::fabs(v));
+            }
+            if (maxdV > 1e-10)
+            {
+                response_correction(qr, qm, mm, cr, nrnb, wcycle, variant, pot, potgrad, dV,
+                                    QMgrad, partgrad, MMgrad, MMgrad_full);
+            }
+        }
     }
 
-    /* The forces get the response of the charges to the difference of the two potentials,
-     * which is the only term of the gradient of the energy above that nothing else covers.
-     * Nothing to do when the two sets of rules coincide: dV is then zero to round-off.
+    /* GMX_QMMM_CORR_STRIDE > 1 in a step that computed the correction: split the gradient into
+     * that of W (the QM Hamiltonian) and that of the correction C = E - W,
+     *   grad C = grad E - [DFTB+ gradient + electrostatic gradient with the rules of the potential].
+     * The arrays above hold grad E, which is what the energy and the virial of this step belong
+     * to. The integration gets in addition (n - 1) grad C in an impulse step, i.e. grad W +
+     * n grad C in all, and -grad C in a step that computed C only for its energy or virial.
      */
-    if (qr->responseCorrection && !dV.empty())
+    if (fullStep && qr->corrStride > 1)
     {
-        double maxdV = 0.;
-        for (double v : dV)
+        const int nMMsr   = mm.nrMMatoms;
+        const int nMMfull = mm.nrMMatoms_full;
+        rvec *    partW = nullptr, *mmW = nullptr, *mmFullW = nullptr;
+        snew(partW, n);
+        snew(mmW, std::max(nMMsr, 1));
+        if (variant == eqmmmPME)
         {
-            maxdV = std::max(maxdV, std::fabs(v));
+            snew(mmFullW, std::max(nMMfull, 1));
         }
-        if (maxdV > 1e-10)
+        // the virial of this step is the one of the full model, prepared above; keep it
+        const bool computeVirialSaved = qr->computeVirial;
+        qr->computeVirial             = false;
+        qr->gradient_QM_MM(cr, nrnb, wcycle, pmeOrNull, variant, partW, mmW, mmFullW, true);
+        qr->computeVirial = computeVirialSaved;
+
+        const real weight = qr->correctionImpulseStep() ? real(qr->corrStride - 1) : real(-1);
+        const real scale  = weight * HARTREE_BOHR2MD;
+        qr->correctionExtraGradient.assign(n + nMMsr + nMMfull, gmx::RVec(0, 0, 0));
+        for (int i = 0; i < n; i++)
         {
-            response_correction(qr, qm, mm, cr, nrnb, wcycle, variant, pot, potgrad, dV,
-                                QMgrad, partgrad, MMgrad, MMgrad_full);
+            for (int d = 0; d < DIM; d++)
+            {
+                const real gradC = (QMgrad[i][d] + partgrad[i][d]) - (QMgradDftb[i][d] + partW[i][d]);
+                qr->correctionExtraGradient[i][d] = scale * gradC;
+            }
+        }
+        for (int k = 0; k < nMMsr; k++)
+        {
+            for (int d = 0; d < DIM; d++)
+            {
+                qr->correctionExtraGradient[n + k][d] = scale * (MMgrad[k][d] - mmW[k][d]);
+            }
+        }
+        if (variant == eqmmmPME)
+        {
+            for (int k = 0; k < nMMfull; k++)
+            {
+                for (int d = 0; d < DIM; d++)
+                {
+                    qr->correctionExtraGradient[n + nMMsr + k][d] =
+                            scale * (MMgrad_full[k][d] - mmFullW[k][d]);
+                }
+            }
+        }
+        sfree(partW);
+        sfree(mmW);
+        if (mmFullW != nullptr)
+        {
+            sfree(mmFullW);
         }
     }
 

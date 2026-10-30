@@ -118,7 +118,8 @@ void calculateLongRangeNonbondeds(t_forcerec*                   fr,
     if (fr->bQMMM)
     {
  //     enerd->term[F_EQM] = fr->qr->calculate_QMMM(cr, &forceOutputs->forceWithShiftForces(), nrnb, wcycle);
-        enerd->term[F_EQM] = fr->qr->calculate_QMMM(cr, forceWithVirial, nrnb, wcycle);
+        fr->qr->stepNeedsEnergy = stepWork.computeEnergy;
+        enerd->term[F_EQM]      = fr->qr->calculate_QMMM(cr, forceWithVirial, nrnb, wcycle);
     }
 
     const bool computePmeOnCpu = (EEL_PME(fr->ic->eeltype) || EVDW_PME(fr->ic->vdwtype))

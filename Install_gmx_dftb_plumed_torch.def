@@ -212,6 +212,12 @@ From: ubuntu:24.04
     #   in dftb_in.hsd -- the default 1e-6 of QMMMtools is not enough. Switch it off with
     #   --env GMX_QMMM_RESPONSE=off.
     export GMX_QMMM_RESPONSE=on
+    # mdrun: apply that correction (the energy correction and the response) every n
+    #   steps as an impulse of n times its force, the rest of the QM/MM in every step.
+    #   1 = every step. 3-4 saves 35-40 % of the time on the test system and conserves
+    #   energy as well (README.md); check the drift on your system before a larger value.
+    #   Needs integrator = md. Set it with --env GMX_QMMM_CORR_STRIDE=n.
+    export GMX_QMMM_CORR_STRIDE=1
 
 %runscript
     exec gmx "$@"
@@ -295,6 +301,10 @@ From: ubuntu:24.04
                                        Costs two extra DFTB+ runs per step and
                                        REQUIRES SCCTolerance = 1e-8 or below in
                                        dftb_in.hsd (QMMMtools writes 1e-6)
+        GMX_QMMM_CORR_STRIDE=1         mdrun: that correction every n steps,
+                                       applied as an impulse (integrator = md);
+                                       3-4 is about 1.5x faster on the test
+                                       system with the same energy conservation
 
     The potential and the gradient follow separate rules.  mdrun prints the
     settings in effect, and grompp and mdrun write qmmm_topology_report.txt

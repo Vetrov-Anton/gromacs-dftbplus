@@ -61,6 +61,7 @@ with `--env VAR=value`:
 | `GMX_QMMM_GRAD_EXCL` | `3` |
 | `GMX_QMMM_GRAD_LA` | `MM1` |
 | `GMX_QMMM_RESPONSE` | `on` |
+| `GMX_QMMM_CORR_STRIDE` | `1` |
 | `OMP_NUM_THREADS` | `1` |
 
 ```bash
@@ -386,6 +387,61 @@ rather than drifts. The price is the last column: 1.8 times slower.
 
 ---
 
+### The correction every n steps: `GMX_QMMM_CORR_STRIDE`
+
+The response term costs two extra DFTB+ calculations per step. With `GMX_QMMM_CORR_STRIDE=n` it is
+computed only every `n` steps, in a way that keeps the energy conserved. The energy is split as
+
+```
+E = W + C ,    W = E(DFTB+) − ½ Σ_A q_A V_img(A) ,    C = E − W
+```
+
+`W` is the energy of the QM Hamiltonian alone; its exact gradient is the DFTB+ gradient plus the
+electrostatic gradient built with the sources of the potential (section 1). `C` is the correction of
+this section, energy and response together, and `∇C = ∇E − ∇W`. Both parts are gradients, so
+the split is conservative, and `C` is applied as an impulse (r-RESPA):
+
+| step | computed | integrated with |
+|---|---|---|
+| `step % n == 0` | SCC, correction, response, `∇W` | `F_W + n·F_C` |
+| other steps | SCC and `∇W` only | `F_W` |
+| other step that needs the energy or the virial | as in the first row | `F_W` |
+
+The energy and the virial are always those of the full model `E`. A step that is not an impulse
+step but needs them (`nstcalcenergy`, `nstenergy`, `nstlog`, `nstpcouple`, the last step) computes
+the correction for them without integrating it, so the schedule of the impulses is kept; this is
+correct, but costs time, so keep those intervals multiples of `n` (mdrun prints a note otherwise).
+Only `integrator = md` (leap-frog), with `GMX_QMMM_RESPONSE=on` and `GMX_QMMM_VARIANT` ≠ 0.
+
+Applying the correction as an impulse is what makes this work: holding `F_C` constant for `n` steps
+would break the time reversibility of the integrator and cause a drift.
+
+The total energy written by leap-frog at an impulse step is shifted by a constant: its kinetic
+energy is the average over the two half steps, and one of them carries the impulse. The shift grows
+as `n² − 1` (0.074·(n² − 1) kJ/mol on the system below) and does not affect the drift.
+
+`mts = yes` of GROMACS is not supported with QM/MM, and mdrun stops: the QM/MM forces are computed
+with the long-range electrostatics, which MTS puts on its slow level, so the whole DFTB+ force —
+the forces within the QM region included — would be applied only every `mts-level2-factor` steps.
+
+**Verification.** `n = 1` reproduces the previous code bit for bit (trajectory, forces, energies).
+At one geometry, the integrated forces with `n = 1, 2, 3` are `F_W + n·F_C` to the precision of
+the output. 20 ps NVE of the solvated tripeptide with three link atoms (0.5 fs, `SCCTolerance =
+1e-10`, `CS`, `GRAD_EXCL=3`, `GRAD_LA=MM1`, 4 OpenMP threads, a shared machine), fit over 2–20 ps:
+
+| n | ns/day | speed-up | drift, kJ/(mol·ns) | by blocks | RMS, kJ/mol |
+|---|---|---|---|---|---|
+| 1 | 0.865 | 1.00 | 40.3 | 50 ± 32 | 0.313 |
+| 2 | 1.169 | 1.35 | 56.3 | 56 ± 35 | 0.298 |
+| 3 | 1.337 | 1.55 | 42.0 | 43 ± 47 | 0.320 |
+| 4 | 1.449 | 1.68 | 49.1 | 46 ± 14 | 0.402 |
+| 6 | 1.670 | 1.93 | 55.2 | 77 ± 37 | 0.718 |
+
+The drift does not grow with `n` up to 6; the scatter starts to grow at `n = 4`. The correction
+force on this system is large — up to ~2000 kJ mol⁻¹ nm⁻¹ on the backbone atoms next to the
+cuts, as large as the total force — so the stride that is safe depends on the system and on the
+boundary scheme; check the energy conservation before production.
+
 ## 4. Virial of the QM/MM forces (mdrun)
 
 The QM/MM forces are added to a buffer of their own, which the single sum over the shift forces
@@ -599,6 +655,7 @@ gradient is the sum of the two entries.
 | `GMX_QMMM_FUDGE_QQ` | mdrun | float | force-field `fudgeQQ` | — |
 | `GMX_QMMM_RESPONSE` | mdrun | `on`, `off` | `on` | `on` |
 | `GMX_QMMM_RESPONSE_EPS` | mdrun | float > 0 | `1e-3` | — |
+| `GMX_QMMM_CORR_STRIDE` | mdrun | integer ≥ 1 | `1` | `1` |
 | `GMX_QMMM_REPORTS` | grompp, mdrun | `off`, `0`, `no`, `false` | on | — |
 | `GMX_QMMM_TOPOLOGY_REPORT` | grompp | file name | `qmmm_topology_report.txt` | — |
 | `GMX_QMMM_EXCLUSION_REPORT` | mdrun | file name | `qmmm_exclusion_report.txt` | — |
@@ -614,7 +671,7 @@ gradient is the sum of the two entries.
 | `GMX_DFTB_ENERGY_CORR` | mdrun | stride in steps | off | — |
 
 An unknown value of `GMX_QMMM_BONDED_SCHEME`, `GMX_QMMM_LJ_SCHEME`, `GMX_QMMM_POT_SCHEME`,
-`GMX_QMMM_GRAD_EXCL`, `GMX_QMMM_GRAD_LA`, `GMX_QMMM_FUDGE_QQ`, `GMX_QMMM_RESPONSE` or
+`GMX_QMMM_GRAD_EXCL`, `GMX_QMMM_GRAD_LA`, `GMX_QMMM_FUDGE_QQ`, `GMX_QMMM_RESPONSE`, `GMX_QMMM_CORR_STRIDE` or
 `GMX_QMMM_RESPONSE_EPS` is a fatal error.
 
 ---

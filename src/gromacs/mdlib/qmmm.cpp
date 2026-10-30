@@ -533,6 +533,21 @@ QMMM_rec::QMMM_rec(const t_commrec*                 cr,
 
     pbcType = fr->pbcType;
 
+    /* The multiple time stepping of GROMACS (mts = yes) is not supported: the QM/MM forces are
+     * computed together with the long-range electrostatics, which MTS requires on its slow
+     * level, so all of DFTB+ -- the forces within the QM region included -- would silently be
+     * applied as an impulse every mts-level2-factor steps. Use GMX_QMMM_CORR_STRIDE instead,
+     * which strides only the correction of the QM/MM boundary.
+     */
+    if (ir->useMts)
+    {
+        gmx_fatal(FARGS,
+                  "QM/MM with DFTB+ does not support mts = yes: the whole QM/MM force, including "
+                  "the forces within the QM region, would be applied only every "
+                  "mts-level2-factor steps. Set mts = no; to save time, apply the QM/MM boundary "
+                  "correction every n steps with GMX_QMMM_CORR_STRIDE=n.");
+    }
+
     int numQmmmGroups = ir->opts.ngQM;
 
     if (numQmmmGroups > 1) {
@@ -684,6 +699,8 @@ QMMM_rec::QMMM_rec(const t_commrec*                 cr,
 		    }
         }
         snew(qm[0].QMcharges, qm[0].nrQMatoms);
+
+        init_correction_stride(ir);
 
         init_dftbplus(&(qm[0]), this, ir, cr); //, wcycle);
     }
@@ -1870,6 +1887,81 @@ void QMMM_rec::init_QMMM_exclusions(const gmx_mtop_t* mtop, const t_forcerec* fr
     }
 }
 
+void QMMM_rec::init_correction_stride(const t_inputrec* ir)
+{
+    corrStride = 1;
+    const char* env = getenv("GMX_QMMM_CORR_STRIDE");
+    if (env == nullptr)
+    {
+        return;
+    }
+    char*      end = nullptr;
+    const long n   = std::strtol(env, &end, 10);
+    if (end == env || *end != '\0' || n < 1)
+    {
+        gmx_fatal(FARGS, "GMX_QMMM_CORR_STRIDE must be a positive integer, but it is '%s'.", env);
+    }
+    if (n == 1)
+    {
+        return;
+    }
+    if (ir->eI != eiMD)
+    {
+        gmx_fatal(FARGS,
+                  "GMX_QMMM_CORR_STRIDE = %ld needs integrator = %s (leap-frog), but the integrator "
+                  "is %s. Unset GMX_QMMM_CORR_STRIDE or set it to 1.",
+                  n, ei_names[eiMD], ei_names[ir->eI]);
+    }
+    if (qm[0].qmmm_variant == eqmmmVACUO)
+    {
+        gmx_fatal(FARGS,
+                  "GMX_QMMM_CORR_STRIDE = %ld has nothing to stride without the QM/MM "
+                  "electrostatics (GMX_QMMM_VARIANT = 0). Unset it or set it to 1.",
+                  n);
+    }
+    if (!responseCorrection)
+    {
+        gmx_fatal(FARGS,
+                  "GMX_QMMM_CORR_STRIDE = %ld needs GMX_QMMM_RESPONSE = on: with it off, there is "
+                  "no correction to apply every n steps, and the forces are not the gradient of "
+                  "any energy. Unset GMX_QMMM_CORR_STRIDE or set it to 1.",
+                  n);
+    }
+    corrStride = static_cast<int>(n);
+
+    fprintf(stdout,
+            "QM/MM boundary correction every %d steps (GMX_QMMM_CORR_STRIDE): the energy of the QM\n"
+            "  Hamiltonian and its forces in every step, the correction of the energy and the\n"
+            "  response of the charges (two extra DFTB+ calculations) every %d steps, applied\n"
+            "  as an impulse of %d times its force (r-RESPA).\n",
+            corrStride, corrStride, corrStride);
+
+    // The energy and the virial need the correction. In a step that is not an impulse step,
+    //   it is computed for them anyway, which costs time, so warn about such settings.
+    std::vector<std::string> notMultiple;
+    const auto check = [&](const char* name, int value) {
+        if (value > 0 && value % corrStride != 0)
+        {
+            notMultiple.push_back(gmx::formatString("%s = %d", name, value));
+        }
+    };
+    check("nstcalcenergy", ir->nstcalcenergy);
+    check("nstenergy", ir->nstenergy);
+    check("nstlog", ir->nstlog);
+    if (ir->epc != epcNO)
+    {
+        check("nstpcouple", ir->nstpcouple);
+    }
+    if (!notMultiple.empty())
+    {
+        fprintf(stdout,
+                "NOTE: %s not a multiple of GMX_QMMM_CORR_STRIDE = %d. The correction is computed\n"
+                "      also in the steps that need the energy or the virial; this is correct, but\n"
+                "      costs two extra DFTB+ calculations in each of them.\n",
+                gmx::joinStrings(notMultiple, ", ").c_str(), corrStride);
+    }
+}
+
 // Map the scaling factors of the potential and of the gradient onto the current
 //   short-range MM list, together with the AMBER charges of the potential. Has to be
 //   redone whenever that list changes, i.e. in every step.
@@ -2429,6 +2521,28 @@ real QMMM_rec::calculate_QMMM(const t_commrec*      cr,
         msmul(w, -0.5, virial);
         m_add(virial, recipVirialCorrection, virial);
         forceWithVirial->addVirialContribution(virial);
+    }
+
+    /* GMX_QMMM_CORR_STRIDE: the part of the force that is for the integration only -- the
+     * impulse of the boundary correction, or its removal in a step that computed it for the
+     * energy or the virial alone. It is added after the virial, which belongs to the full model.
+     */
+    if (GMX_QMMM_DFTBPLUS && !correctionExtraGradient.empty())
+    {
+        const int nQM = qm_->nrQMatoms;
+        const int nMM = mm_->nrMMatoms;
+        for (int i = 0; i < nQM; i++)
+        {
+            fMM[qm_->indexQM[i]] -= correctionExtraGradient[i];
+        }
+        for (int i = 0; i < nMM; i++)
+        {
+            fMM[mm_->indexMM[i]] -= correctionExtraGradient[nQM + i];
+        }
+        for (int i = 0; i < mm_->nrMMatoms_full; i++)
+        {
+            fMM[mm_->indexMM_full[i]] -= correctionExtraGradient[nQM + nMM + i];
+        }
     }
 
     sfree(forces);
