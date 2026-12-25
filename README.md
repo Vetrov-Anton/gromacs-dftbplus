@@ -271,7 +271,7 @@ from the defaults compiled into the code; override them with
 | `GMX_QMMM_PME_DIPCOR` | `mdrun` | Unset; unsupported with PME | Unset |
 | `GMX_DFTB_*` variables listed under trajectory output | `mdrun` | Output disabled | Unset |
 
-`GMX_QMMM_GRAD_EXCL` accepts `0`, `1`, `2`, `3`, or `BONDED`;
+`GMX_QMMM_GRAD_EXCL` accepts `0`, `1`, `2`, `3`, `BONDED`, or `pot`;
 `GMX_QMMM_FUDGE_QQ` takes a number; `GMX_QMMM_RESPONSE_EPS` takes a positive number;
 `GMX_QMMM_CORR_STRIDE` takes a positive integer. The named boundary schemes are
 listed in their respective sections. Boolean settings accept `on`/`off`;
@@ -360,6 +360,18 @@ arrangements cause `mdrun` to stop and identify the affected atoms.
 | `2` | Exclude 1–2 and 1–3 pairs. |
 | `3` | Exclude 1–2 and 1–3 pairs; scale 1–4 pairs. |
 | `BONDED` | Derive exclusions and scaling from the bonded terms present in the `.tpr`. |
+| `pot` | Use the SCC boundary charges and extra sites for every QM atom, including link atoms. |
+
+With `GMX_QMMM_GRAD_EXCL=pot`, leave `GMX_QMMM_GRAD_LA` unset or set it to `none`.
+The response correction defaults to off in this mode. Explicit `GMX_QMMM_RESPONSE=on`
+(including a container preset) is a fatal configuration error. Set
+`GMX_QMMM_RESPONSE=off` and `GMX_QMMM_CORR_STRIDE=1`. The usual PME correction
+for double counting QM images still applies. For example:
+
+```bash
+GMX_QMMM_POT_SCHEME=CS GMX_QMMM_GRAD_EXCL=pot \
+GMX_QMMM_RESPONSE=off GMX_QMMM_VARIANT=1 gmx mdrun -ntomp 1
+```
 
 For `0`–`3`, pair distances are shortest paths in the bond graph, including bonds,
 constraints, and connectivity entries. For `BONDED`, a QM–MM bond excludes its
@@ -384,6 +396,9 @@ The 1–4 scale factor is the force field's `fudgeQQ` unless overridden by
 | `QM1` | Retain each link atom's own Mulliken charge and coordinates; inherit its QM1 atom's pair exclusions and scaling factors. |
 | `MM1` | Retain its own charge and coordinates; count bond paths from MM1. Exclude the interaction with MM1 itself, then apply the selected bond-distance rules. |
 | `exclude` | Set link-atom charges to zero for gradient electrostatics and distribute their charges uniformly over the MM atoms of the same molecule. |
+| `none` | Apply no separate LA exclusions. Numeric and bonded modes use full LA–MM interactions including MM1. With `GRAD_EXCL=pot`, all atoms follow `POT_SCHEME`. |
+
+`GMX_QMMM_GRAD_LA=pot` is invalid. Select `GMX_QMMM_GRAD_EXCL=pot` for the whole region.
 
 For example, with `GMX_QMMM_GRAD_LA=MM1` and `GMX_QMMM_GRAD_EXCL=3`, a link
 atom's interactions with MM1 itself and with MM atoms one or two bonds from

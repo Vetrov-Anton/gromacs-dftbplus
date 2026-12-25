@@ -763,7 +763,7 @@ void removeQmmmAtomCharges(gmx_mtop_t* mtop, gmx::ArrayRef<const int> qmmmAtoms)
 // other MM atoms of their molecule (AMBER). These act on the QM atoms only; the
 // topology, the MM interactions and the gradient do not see them.
 //
-// Gradient (GMX_QMMM_GRAD_EXCL = 0, 1, 2, 3 or BONDED, default 3): the QM--MM pairs
+// Gradient (GMX_QMMM_GRAD_EXCL = 0, 1, 2, 3, BONDED or pot, default 3): the QM--MM pairs
 // up to 1-3 are removed and the 1-4 pairs scaled by GMX_QMMM_FUDGE_QQ (default
 // fudgeQQ of the force field), with the bonded distance either counted along the
 // bond graph or taken from the bonds, angles and proper dihedrals of the tpr.
@@ -847,6 +847,7 @@ const char* gradLaName(QMMM_rec::GradLa la)
 {
     switch (la)
     {
+        case QMMM_rec::GradLa::Full: return "none";
         case QMMM_rec::GradLa::QM1: return "QM1";
         case QMMM_rec::GradLa::Exclude: return "exclude";
         default: return "MM1";
@@ -922,10 +923,17 @@ void writeQmmmExclusionReport(const gmx_mtop_t* mtop, const QMMM_rec& qr, const 
     fprintf(fp, "; labels are RESIDUEnumber ATOMNAME from the topology; LA = link atom\n");
     fprintf(fp, "; potential passed to DFTB+: GMX_QMMM_POT_SCHEME = %s\n", potSchemeName(qr.potScheme));
     fprintf(fp, "; QM/MM gradient: GMX_QMMM_GRAD_EXCL = %s, GMX_QMMM_FUDGE_QQ = %g, GMX_QMMM_GRAD_LA = %s\n",
-            qr.gradBonded ? "BONDED" : gmx::formatString("%d", qr.gradExcl).c_str(), qr.gradFudgeQQ,
+            qr.gradientUsesPotential ? "pot" : qr.gradBonded ? "BONDED" : gmx::formatString("%d", qr.gradExcl).c_str(), qr.gradFudgeQQ,
             gradLaName(qr.gradLa));
-    fprintf(fp, "; the potential and the gradient are independent: a pair listed for one of them\n");
-    fprintf(fp, ";   has the full charge in the other one unless listed there as well\n\n");
+    if (qr.gradientUsesPotential)
+    {
+        fprintf(fp, "; All QM atoms including link atoms use the potential charge scheme.\n\n");
+    }
+    else
+    {
+        fprintf(fp, "; the potential and the gradient are independent: a pair listed for one of them\n");
+        fprintf(fp, ";   has the full charge in the other one unless listed there as well\n\n");
+    }
 
     fprintf(fp, "[ qm_atoms ]\n; %d atoms, in the order of the QM group\n", nrQMatoms);
     for (int j = 0; j < nrQMatoms; j++)
@@ -1012,16 +1020,21 @@ void writeQmmmExclusionReport(const gmx_mtop_t* mtop, const QMMM_rec& qr, const 
         fprintf(fp, "; %d pairs\n", count);
     };
     writeGradSection("gradient_qm_mm",
-                     "QM--MM pairs removed (factor 0) or scaled in the QM/MM gradient; all other pairs "
-                     "have factor 1",
+                     qr.gradientUsesPotential ? "same sources as GMX_QMMM_POT_SCHEME"
+                                              : "QM--MM pairs removed (factor 0) or scaled; other pairs have factor 1",
                      false);
-    writeGradSection("gradient_link_atoms",
-                     qr.gradLaExcluded()
-                             ? "link atoms: no charge in the gradient, spread over their molecule"
-                             : (qr.gradLaAsMM1()
-                                        ? "link atoms, excluded as if they were their MM1 atom"
-                                        : "link atoms, excluded as if they were their QM1 atom"),
-                     true);
+    const char* laRules = nullptr;
+    switch (qr.gradLa)
+    {
+        case QMMM_rec::GradLa::Full:
+            laRules = qr.gradientUsesPotential ? "link atoms: same sources as GMX_QMMM_POT_SCHEME"
+                                               : "link atoms: all LA--MM factors are 1";
+            break;
+        case QMMM_rec::GradLa::Exclude: laRules = "link atoms: no charge in the gradient, spread over their molecule"; break;
+        case QMMM_rec::GradLa::MM1: laRules = "link atoms, excluded as if they were their MM1 atom"; break;
+        case QMMM_rec::GradLa::QM1: laRules = "link atoms, excluded as if they were their QM1 atom"; break;
+    }
+    writeGradSection("gradient_link_atoms", laRules, true);
 
     // What the force field keeps at the boundary, as stored in the tpr. The terms that
     //   grompp removed are no longer in the tpr and are listed in the report of grompp.
@@ -1171,13 +1184,18 @@ void QMMM_rec::init_QMMM_exclusions(const gmx_mtop_t* mtop, const t_forcerec* fr
         }
     }
 
+    gradientUsesPotential = false;
     gradExcl   = 3;
     gradBonded = false;
     if ((env = getenv("GMX_QMMM_GRAD_EXCL")) != nullptr)
     {
         char*      end = nullptr;
         const long n   = std::strtol(env, &end, 10);
-        if (gmx_strcasecmp(env, "BONDED") == 0)
+        if (gmx_strcasecmp(env, "pot") == 0)
+        {
+            gradientUsesPotential = true;
+        }
+        else if (gmx_strcasecmp(env, "BONDED") == 0)
         {
             gradBonded = true;
         }
@@ -1187,7 +1205,7 @@ void QMMM_rec::init_QMMM_exclusions(const gmx_mtop_t* mtop, const t_forcerec* fr
         }
         else
         {
-            gmx_fatal(FARGS, "GMX_QMMM_GRAD_EXCL must be 0, 1, 2, 3 or BONDED, but it is '%s'.", env);
+            gmx_fatal(FARGS, "GMX_QMMM_GRAD_EXCL must be 0, 1, 2, 3, BONDED or pot, but it is '%s'.", env);
         }
     }
 
@@ -1216,13 +1234,17 @@ void QMMM_rec::init_QMMM_exclusions(const gmx_mtop_t* mtop, const t_forcerec* fr
         {
             gradLa = GradLa::QM1;
         }
+        else if (gmx_strcasecmp(env, "none") == 0)
+        {
+            gradLa = GradLa::Full;
+        }
         else if (gmx_strcasecmp(env, "exclude") == 0)
         {
             gradLa = GradLa::Exclude;
         }
         else
         {
-            gmx_fatal(FARGS, "GMX_QMMM_GRAD_LA must be QM1, MM1 or exclude, but it is '%s'.", env);
+            gmx_fatal(FARGS, "GMX_QMMM_GRAD_LA must be QM1, MM1, none or exclude, but it is '%s'.", env);
         }
     }
 
@@ -1239,7 +1261,7 @@ void QMMM_rec::init_QMMM_exclusions(const gmx_mtop_t* mtop, const t_forcerec* fr
      *   The two never come apart: the response correction is the gradient of exactly the
      *   energy that the energy correction reports.
      */
-    responseCorrection = true;
+    responseCorrection = !gradientUsesPotential;
     if ((env = getenv("GMX_QMMM_RESPONSE")) != nullptr)
     {
         if (gmx_strcasecmp(env, "on") == 0 || gmx_strcasecmp(env, "yes") == 0
@@ -1256,6 +1278,20 @@ void QMMM_rec::init_QMMM_exclusions(const gmx_mtop_t* mtop, const t_forcerec* fr
         {
             gmx_fatal(FARGS, "GMX_QMMM_RESPONSE must be on or off, but it is '%s'.", env);
         }
+    }
+    if (gradientUsesPotential && responseCorrection)
+    {
+        gmx_fatal(FARGS, "GMX_QMMM_GRAD_EXCL=pot requires GMX_QMMM_RESPONSE=off. "
+                         "The potential and gradient already use the same charges.");
+    }
+    if (gradientUsesPotential)
+    {
+        if (getenv("GMX_QMMM_GRAD_LA") != nullptr && gradLa != GradLa::Full)
+        {
+            gmx_fatal(FARGS, "GMX_QMMM_GRAD_EXCL=pot applies to every QM atom. "
+                             "Unset GMX_QMMM_GRAD_LA or use GMX_QMMM_GRAD_LA=none.");
+        }
+        gradLa = GradLa::Full;
     }
     if ((env = getenv("GMX_QMMM_RESPONSE_EPS")) != nullptr)
     {
@@ -1724,7 +1760,7 @@ void QMMM_rec::init_QMMM_exclusions(const gmx_mtop_t* mtop, const t_forcerec* fr
     for (int j = 0; j < qm_.nrQMatoms; j++)
     {
         const int a = qm_.indexQM[j];
-        if (isLA[a])
+        if (gradientUsesPotential || isLA[a])
         {
             continue;
         }
@@ -1740,6 +1776,11 @@ void QMMM_rec::init_QMMM_exclusions(const gmx_mtop_t* mtop, const t_forcerec* fr
     for (const QmmmLinkAtom& l : linkAtoms)
     {
         const int j = qmOfAtom[l.la];
+        if (gradLa == GradLa::Full)
+        {
+            // No separate LA exclusions. GRAD_EXCL=pot selects SCC sources globally.
+            continue;
+        }
         if (gradLa == GradLa::Exclude)
         {
             // The link atom carries no charge in the gradient at all, so there is
@@ -1840,9 +1881,14 @@ void QMMM_rec::init_QMMM_exclusions(const gmx_mtop_t* mtop, const t_forcerec* fr
     fprintf(stdout,
             "QM/MM gradient: GMX_QMMM_GRAD_EXCL = %s, %d QM--MM pairs removed, %d scaled with "
             "GMX_QMMM_FUDGE_QQ = %g;\n  %zu link atoms, GMX_QMMM_GRAD_LA = %s.\n",
-            gradBonded ? "BONDED" : gmx::formatString("%d", gradExcl).c_str(), nExcluded, nScaled,
+            gradientUsesPotential ? "pot" : gradBonded ? "BONDED" : gmx::formatString("%d", gradExcl).c_str(), nExcluded, nScaled,
             gradFudgeQQ, linkAtoms.size(), gradLaName(gradLa));
-    if (responseCorrection)
+    if (gradientUsesPotential)
+    {
+        fprintf(stdout, "QM/MM: GMX_QMMM_RESPONSE = off, all gradients use GMX_QMMM_POT_SCHEME = %s.\n",
+                potSchemeName(potScheme));
+    }
+    else if (responseCorrection)
     {
         fprintf(stdout,
                 "QM/MM energy and forces (GMX_QMMM_RESPONSE = on): the QM--MM electrostatics of the\n"

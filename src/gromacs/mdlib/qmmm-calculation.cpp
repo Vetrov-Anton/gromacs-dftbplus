@@ -1164,6 +1164,7 @@ void QMMM_rec::gradient_QM_MM(const t_commrec*  cr,
                               rvec*             MMgrad_full,
                               bool              potentialRules)
 {
+  potentialRules = potentialRules || gradientUsesPotential;
   QMMM_QMrec& qm_ = qm[0];
   QMMM_MMrec& mm_ = mm[0];
 //t_QMMM_PME *pme_full   = qr->pme_full;
@@ -1179,7 +1180,7 @@ void QMMM_rec::gradient_QM_MM(const t_commrec*  cr,
    * zeroed by qmmmScaleFactorPot() and the fictitious point charges of the boundary scheme
    * added at the end, and the plain Mulliken charges on the QM atoms. The exclusions of the
    * gradient play no role then. This is what the response correction of the forces needs;
-   * it is never the gradient that mdrun applies to the atoms.
+   * GRAD_EXCL=pot applies this gradient directly to all atoms.
    */
   if (!potentialRules)
   {

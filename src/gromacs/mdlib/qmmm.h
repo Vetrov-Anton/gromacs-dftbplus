@@ -346,12 +346,11 @@ public:
     int  gradExcl    = 3;
     bool gradBonded  = false;
     real gradFudgeQQ = 1.0;
-    // Link atoms in the gradient (GMX_QMMM_GRAD_LA): they are excluded as if they were
-    //   their QM1 atom or, by default, their MM1 atom; or they are taken out of the QM/MM
-    //   electrostatic gradient altogether (exclude), their charge being spread evenly over
-    //   the MM atoms of their own molecule so that the total charge is preserved.
+    // GRAD_EXCL=pot uses the Hamiltonian sources for the entire QM region.
+    bool gradientUsesPotential = false;
     enum class GradLa
     {
+        Full,   // full MM charges without exclusions
         QM1,    // the exclusions of the QM1 atom
         MM1,    // the exclusions counted from the MM1 atom (default)
         Exclude // zero charge in the gradient, spread over the MM atoms of the molecule
@@ -600,6 +599,7 @@ public:
                         rvec*             MMgrad,
                         rvec*             MMgrad_full,
                         bool              potentialRules = false);
+
 
     real calculate_QMMM(const t_commrec*           cr,
                         gmx::ForceWithVirial*      forceWithVirial,
