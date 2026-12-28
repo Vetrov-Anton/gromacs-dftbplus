@@ -53,6 +53,6 @@ void gather_f_bsplines(const struct gmx_pme_t* pme,
                        bool                    bMMforcesOnly);
 
 real gather_energy_bsplines(struct gmx_pme_t* pme, const real* grid, PmeAtomComm* atc,
-                            int nrQMatoms, real *potential);
+                            int nrQMatoms, real *potential, int thread);
 
 #endif

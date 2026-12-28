@@ -14,17 +14,20 @@ env.update(OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', GMX_DFTB_CHARGES='1',
            GMX_DFTB_QMMM_GRAD='1', GMX_DFTB_QMMM_GRAD_FULL='1', GMX_DFTB_ENERGY_CORR='1')
 
 def run(name, scheme='none', excl='3', la=None, response=None, version='build', error=None,
-        frame=None, variant='1'):
+        frame=None, variant='1', threads=1, method=None):
     d = tests/name
     d.mkdir()
     (d/'dftb_in.hsd').write_text((inputs/'dftb_in.hsd').read_text().replace('../../sk/',str(root/'sk')+'/'))
-    options = dict(VARIANT=variant, POT_SCHEME=scheme, GRAD_EXCL=excl, GRAD_LA=la, RESPONSE=response)
+    options = dict(VARIANT=variant, POT_SCHEME=scheme, GRAD_EXCL=excl, GRAD_LA=la, RESPONSE=response,
+                   RESPONSE_METHOD=method)
     flags = {'GMX_QMMM_'+k:v for k,v in options.items() if v is not None}
-    cmd = [root/version/'bin/gmx','mdrun','-s',inputs/'sp.tpr','-deffnm','run','-ntomp','1',
+    cmd = [root/version/'bin/gmx','mdrun','-s',inputs/'sp.tpr','-deffnm','run','-ntomp',str(threads),
            '-notunepme','-nsteps','0']
     if frame:
         cmd[3] = frame
     with (d/'out').open('w') as log:
+        flags['OMP_NUM_THREADS'] = str(threads)
+        flags['LD_LIBRARY_PATH'] = str(root/version/'lib') + ':' + env.get('LD_LIBRARY_PATH','')
         proc = subprocess.run(cmd,env={**env,**flags},cwd=d,stdout=log,stderr=subprocess.STDOUT)
     if error:
         assert proc.returncode and error in (d/'out').read_text(), name
@@ -89,6 +92,40 @@ def finite_difference(name, scheme, excl, la, atoms):
         difference = abs(force[i]-numeric)
         print('FD',name,atom,force[i],numeric,difference,flush=True)
         assert difference < 0.005, (name,atom,difference)
+
+if sys.argv[2:] == ['--response-method']:
+    run('invalid', 'CS', method='wrong', error='must be central or forward')
+    default = run('default', 'CS')
+    central = run('central', 'CS', method='central')
+    same(default, central)
+    forward = run('forward', 'CS', method='forward')
+    for d, method, count in [(central, 'central', 3), (forward, 'forward', 2)]:
+        assert 'GMX_QMMM_RESPONSE_METHOD = ' + method in (d/'out').read_text()
+        assert (d/'dftb_in.out').read_text().count('iSCC') == count
+    assert abs(energy(central) - energy(forward)) < 1e-7
+    delta = max(abs(x-y) for x,y in zip(forces(central),forces(forward)))
+    assert 0 < delta < 1.0, delta
+    for d in [run('off', 'CS', response='off', method='forward'),
+              run('matched', 'CS', 'pot', method='forward')]:
+        assert (d/'dftb_in.out').read_text().count('iSCC') == 1
+    sys.exit(0)
+
+if sys.argv[2:] == ['--openmp']:
+    # serial/ contains the stage-one binary and libgromacs built with the same options.
+    modes = [(scheme,'pot',None,str(v)) for scheme in ('none','RC','RCD','CS','AMBER') for v in range(1,5)]
+    modes.extend(('CS',excl,la,'1') for excl in ('0','1','2','3','BONDED') for la in ('none','MM1','QM1','exclude'))
+    for scheme,excl,la,v in modes:
+        name = '_'.join([scheme,excl,la or 'auto',v])
+        ref = run(name+'_serial',scheme,excl,la,version='serial',variant=v)
+        for nt in (1, 2, 4):
+            d = run(name+'_'+str(nt),scheme,excl,la,variant=v,threads=nt)
+            de = abs(energy(d)-energy(ref))
+            f, fref = forces(d), forces(ref)
+            assert len(f) == len(fref)
+            df = max(abs(x-y) for x,y in zip(f,fref))
+            print('DELTA',name,nt,de,df,flush=True)
+            assert de < 1e-6 and df < 1e-4
+    sys.exit(0)
 
 for la in ('MM1','QM1','exclude'):
     same(run('ref_'+la,'CS','3',la,version='baseline'),run('new_'+la,'CS','3',la))

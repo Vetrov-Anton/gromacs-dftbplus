@@ -421,6 +421,12 @@ public:
     // GMX_QMMM_RESPONSE switches the whole model: with it on, the reported energy follows the
     //   rules of the gradient and the forces get the response term that makes them its
     //   gradient; with it off, both are what the code did before either existed.
+    enum class ResponseMethod
+    {
+        Central,
+        Forward
+    };
+    ResponseMethod responseMethod = ResponseMethod::Central;
     bool   responseCorrection = true;
     double responseEps        = 1e-3;
 

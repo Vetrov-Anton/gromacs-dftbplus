@@ -45,6 +45,9 @@
 
 #if GMX_QMMM_DFTBPLUS
 
+#if defined(__linux__)
+#    include <dlfcn.h>
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -63,6 +66,8 @@
 #include "gromacs/math/units.h"
 #include "gromacs/math/vec.h"
 #include "gromacs/mdlib/qmmm.h"
+#include "gromacs/mdlib/gmx_omp_nthreads.h"
+#include "gromacs/utility/gmxomp.h"
 #include "gromacs/mdtypes/forcerec.h"
 #include "gromacs/mdtypes/md_enums.h"
 #include "gromacs/timing/cyclecounter.h"
@@ -201,6 +206,41 @@ extern "C" void calcqmextpotgrad(void *refptr, gmx_unused double *q, double *ext
 
 /* DFTBPLUS interface routines */
 
+// Use the PP team selected by mdrun, including when -ntomp is automatic.
+// DFTB+ runs on the calling thread and can invoke BLAS during initialization.
+static void configureDftbThreads()
+{
+    const int threads = std::max(1, gmx_omp_nthreads_get(emntDefault));
+    gmx_omp_set_num_threads(threads);
+    printf("QM/MM threads: DFTB+ OpenMP=%d\n", gmx_omp_get_max_threads());
+#if defined(__linux__)
+    // Resolve the linked backend without introducing a second BLAS dependency.
+    using SetInt = void (*)(int);
+    using GetInt = int (*)();
+    const auto setMkl = reinterpret_cast<SetInt>(dlsym(RTLD_DEFAULT, "MKL_Set_Num_Threads"));
+    const auto getMkl = reinterpret_cast<GetInt>(dlsym(RTLD_DEFAULT, "MKL_Get_Max_Threads"));
+    const auto setDynamic = reinterpret_cast<SetInt>(dlsym(RTLD_DEFAULT, "MKL_Set_Dynamic"));
+    const auto setBlas = reinterpret_cast<SetInt>(dlsym(RTLD_DEFAULT, "openblas_set_num_threads"));
+    const auto getBlas = reinterpret_cast<GetInt>(dlsym(RTLD_DEFAULT, "openblas_get_num_threads"));
+    if (setMkl && getMkl && setDynamic)
+    {
+        setDynamic(0);
+        setMkl(threads);
+        printf("QM/MM threads: Intel MKL=%d\n", getMkl());
+    }
+    else if (setBlas && getBlas)
+    {
+        // Also overrides OPENBLAS_NUM_THREADS for the pthreads implementation.
+        setBlas(threads);
+        printf("QM/MM threads: OpenBLAS=%d\n", getBlas());
+    }
+    else
+    {
+        fprintf(stderr, "QM/MM: unable to set the BLAS thread count for DFTB+.\n");
+    }
+#endif
+}
+
 void init_dftbplus(QMMM_QMrec*       qm,
                    QMMM_rec*         qr,
                 // const t_forcerec* fr,
@@ -248,6 +288,7 @@ void init_dftbplus(QMMM_QMrec*       qm,
     /* Fill up the context with all the relevant data! */
 
     /* Initialize the DFTB+ calculator */
+    configureDftbThreads();
     dftbp_init(&calculator, "dftb_in.out");
     printf("DFTB+ calculator has been created!\n");
 
@@ -350,9 +391,9 @@ void init_dftbplus(QMMM_QMrec*       qm,
  *
  *   and dW/dR is an ordinary Hellmann-Feynman gradient of the perturbed calculation: the
  *   DFTB+ gradient plus the electrostatic gradient built with the sources of V', at the
- *   charges q(eps). Two extra SCC calculations, warm-started from the converged density,
- *   give it by central difference. The perturbation eps*dV is tiny, so the difference stays
- *   in the linear regime; a tight SCCTolerance is required, or its noise dominates.
+ *   charges q(eps). The central difference uses two additional SCC calculations.
+ *   The forward difference uses the original solution and one additional SCC calculation.
+ *   Both methods need tight SCC convergence to limit cancellation error.
  *
  * The perturbation dV is dE/dq at the SCC solution, which energy_correction() supplies. It is
  *   the plain difference of the two potentials with the usual charge sets, and something less
@@ -369,6 +410,7 @@ static void response_correction(QMMM_rec*                  qr,
                                 const double*              pot,
                                 double*                    potgrad,
                                 const std::vector<double>& dV,
+                                const double*              baseGradient,
                                 rvec*                      QMgrad,
                                 rvec*                      partgrad,
                                 rvec*                      MMgrad,
@@ -378,6 +420,7 @@ static void response_correction(QMMM_rec*                  qr,
     const int    nMM     = mm.nrMMatoms;
     const int    nMMfull = (variant == eqmmmPME) ? mm.nrMMatoms_full : 0;
     const double eps     = qr->responseEps;
+    const bool   forward = qr->responseMethod == QMMM_rec::ResponseMethod::Forward;
 
     /* The extra SCC calculations overwrite both of these through the callback that supplies
      * the potential of the periodic QM images; the step's own values are restored at the end.
@@ -398,31 +441,45 @@ static void response_correction(QMMM_rec*                  qr,
     /* The reciprocal-space virial correction of this step, and the one of each perturbed
      * calculation: the response contributes to the virial through its own forces, whose
      * reciprocal-space part needs the same treatment, and the derivative with respect to
-     * the perturbation gives it by the same central difference.
+     * the perturbation gives it by the same finite difference.
      */
     matrix recipVirStep, recipVirPert[2];
     copy_mat(qr->recipVirialCorrection, recipVirStep);
 
     for (int p = 0; p < 2; p++)
     {
-        const double sign = (p == 0) ? 1. : -1.;
-        for (int j = 0; j < n; j++)
+        if (forward && p == 1)
         {
-            // DFTB+ takes the negative of the potential, as in the main call below
-            potPert[j] = pot[j] - sign * eps * dV[j];
+            // g(0) uses the original SCC solution. Its electrostatic part must
+            // use the Hamiltonian rules, just like g(+eps), even in mixed modes.
+            gPert[p].assign(baseGradient, baseGradient + 3 * n);
+            for (int j = 0; j < n; j++)
+            {
+                qm->QMcharges_set(j, qSaved[j]);
+                qm->pot_qmqm_set(j, imageSaved[j]);
+            }
         }
-        gPert[p].assign(3 * n, 0.);
-        double ePert;
-        wallcycle_start(wcycle, ewcQM);
-        dftbp_set_external_potential(qm->dpcalc, potPert.data(), potgrad);
-        dftbp_get_energy(qm->dpcalc, &ePert);
-        dftbp_get_gross_charges(qm->dpcalc, qPert.data());
-        dftbp_get_gradients(qm->dpcalc, gPert[p].data());
-        wallcycle_stop(wcycle, ewcQM);
-
-        for (int j = 0; j < n; j++)
+        else
         {
-            qm->QMcharges_set(j, (real) qPert[j]);
+            const double sign = (p == 0) ? 1. : -1.;
+            for (int j = 0; j < n; j++)
+            {
+                // DFTB+ takes the negative of the potential, as in the main call below
+                potPert[j] = pot[j] - sign * eps * dV[j];
+            }
+            gPert[p].assign(3 * n, 0.);
+            double ePert;
+            wallcycle_start(wcycle, ewcQM);
+            dftbp_set_external_potential(qm->dpcalc, potPert.data(), potgrad);
+            dftbp_get_energy(qm->dpcalc, &ePert);
+            dftbp_get_gross_charges(qm->dpcalc, qPert.data());
+            dftbp_get_gradients(qm->dpcalc, gPert[p].data());
+            wallcycle_stop(wcycle, ewcQM);
+
+            for (int j = 0; j < n; j++)
+            {
+                qm->QMcharges_set(j, (real) qPert[j]);
+            }
         }
         snew(partPert[p], n);
         snew(mmPert[p], std::max(nMM, 1));
@@ -436,27 +493,27 @@ static void response_correction(QMMM_rec*                  qr,
         copy_mat(qr->recipVirialCorrection, recipVirPert[p]);
     }
 
-    const double inv2eps = 1. / (2. * eps);
+    const double invStep = 1. / (forward ? eps : 2. * eps);
     for (int i = 0; i < n; i++)
     {
         for (int m = 0; m < DIM; m++)
         {
-            QMgrad[i][m] += (real)((gPert[0][3 * i + m] - gPert[1][3 * i + m]) * inv2eps);
-            partgrad[i][m] += (real)((partPert[0][i][m] - partPert[1][i][m]) * inv2eps);
+            QMgrad[i][m] += (real)((gPert[0][3 * i + m] - gPert[1][3 * i + m]) * invStep);
+            partgrad[i][m] += (real)((partPert[0][i][m] - partPert[1][i][m]) * invStep);
         }
     }
     for (int k = 0; k < nMM; k++)
     {
         for (int m = 0; m < DIM; m++)
         {
-            MMgrad[k][m] += (real)((mmPert[0][k][m] - mmPert[1][k][m]) * inv2eps);
+            MMgrad[k][m] += (real)((mmPert[0][k][m] - mmPert[1][k][m]) * invStep);
         }
     }
     for (int k = 0; k < nMMfull; k++)
     {
         for (int m = 0; m < DIM; m++)
         {
-            MMgrad_full[k][m] += (real)((mmFullPert[0][k][m] - mmFullPert[1][k][m]) * inv2eps);
+            MMgrad_full[k][m] += (real)((mmFullPert[0][k][m] - mmFullPert[1][k][m]) * invStep);
         }
     }
 
@@ -466,7 +523,7 @@ static void response_correction(QMMM_rec*                  qr,
         {
             for (int b = 0; b < DIM; b++)
             {
-                recipVirStep[a][b] += (recipVirPert[0][a][b] - recipVirPert[1][a][b]) * inv2eps;
+                recipVirStep[a][b] += (recipVirPert[0][a][b] - recipVirPert[1][a][b]) * invStep;
             }
         }
     }
@@ -804,7 +861,7 @@ real call_dftbplus(QMMM_rec*         qr,
             }
             if (maxdV > 1e-10)
             {
-                response_correction(qr, qm, mm, cr, nrnb, wcycle, variant, pot, potgrad, dV,
+                response_correction(qr, qm, mm, cr, nrnb, wcycle, variant, pot, potgrad, dV, grad,
                                     QMgrad, partgrad, MMgrad, MMgrad_full);
             }
         }

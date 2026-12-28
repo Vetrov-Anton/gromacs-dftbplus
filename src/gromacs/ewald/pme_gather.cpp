@@ -331,9 +331,14 @@ void gather_f_bsplines(const gmx_pme_t*    pme,
     /* Note that unrolling this loop by templating this function on order
      * deteriorates performance significantly with gcc5/6/7.
      */
-    for (int nn = 0; nn < spline->n && (!bForQMMM || nn < nrQMatoms || bMMforcesOnly); nn++)
+    for (int nn = 0; nn < spline->n; nn++)
     {
         const int  n           = spline->ind[nn];
+        // The global atom index determines QM membership across all PME threads.
+        if (bForQMMM && !bMMforcesOnly && n >= nrQMatoms)
+        {
+            continue;
+        }
         const real coefficient = scale * atc->coefficient[n];
 
         if (bClearF)
@@ -373,7 +378,7 @@ void gather_f_bsplines(const gmx_pme_t*    pme,
 
 
 real gather_energy_bsplines(gmx_pme_t* pme, const real* grid, PmeAtomComm* atc,
-                            int nrQMatoms, real *potential) /* nrQMatoms == 0 means no QM/MM */
+                            int nrQMatoms, real *potential, int thread) /* nrQMatoms == 0 means no QM/MM */
 {
     splinedata_t* spline;
     int           ithx, ithy, ithz, i0, j0, k0;
@@ -384,22 +389,27 @@ real gather_energy_bsplines(gmx_pme_t* pme, const real* grid, PmeAtomComm* atc,
     int           norder;
     int           order;
 
-    spline = &atc->spline[0];
+    spline = &atc->spline[thread];
 
     order = pme->pme_order;
 
     energy = 0;
-    /* For QM/MM, do it only for QM atoms because
-     * we are not interested in the potential on MM atoms at this point.
-     */
-    for (int n = 0; (n < atc->numAtoms() && (nrQMatoms == 0 || n < nrQMatoms) ); n++)
+    // The QM/MM grid is partitioned by thread. Spline coefficients use
+    // local positions, while coordinates and output use global atom indices.
+    const int count = nrQMatoms > 0 ? spline->n : atc->numAtoms();
+    for (int local = 0; local < count; ++local)
     {
+        const int n = nrQMatoms > 0 ? spline->ind[local] : local;
+        if (nrQMatoms > 0 && n >= nrQMatoms)
+        {
+            continue;
+        }
         coefficient = atc->coefficient[n];
 
         if (coefficient != 0 || nrQMatoms > 0) /* For QM/MM, do not check the (MM) charge which is set to 0. */
         {
             idxptr = atc->idx[n];
-            norder = n * order;
+            norder = local * order;
 
             i0 = idxptr[XX];
             j0 = idxptr[YY];

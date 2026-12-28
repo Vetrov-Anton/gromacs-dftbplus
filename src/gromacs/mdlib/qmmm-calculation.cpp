@@ -2,6 +2,8 @@
 #include "gmxpre.h"
 
 #include "qmmm.h"
+#include "qmmm_threading.h"
+#include "gromacs/utility/exceptions.h"
 
 #include "config.h"
 
@@ -177,6 +179,7 @@ void QMMM_rec::calculate_SR_QM_MM(int variant,
     real big_a =   (5 * r_c - 2 * r_1) / (CUB(r_c) * SQR(r_d));
     real big_b = - (4 * r_c - 2 * r_1) / (CUB(r_c) * CUB(r_d));
     real big_c = - 1 / r_c - big_a / 3 * CUB(r_d) - big_b / 4 * QRT(r_d);
+#pragma omp parallel for num_threads(qmmm::threadCount(mm_.nrMMatoms)) schedule(static)
     for (int j=0; j<qm_.nrQMatoms; j++) { // do it for every QM atom
       pot[j] = 0.;
       int under_r1=0, under_rc=0;
@@ -212,6 +215,7 @@ void QMMM_rec::calculate_SR_QM_MM(int variant,
   {
     real r_c = rcoul;
     real big_c = 3. / (2. * r_c);
+#pragma omp parallel for num_threads(qmmm::threadCount(mm_.nrMMatoms)) schedule(static)
     for (int j=0; j<qm_.nrQMatoms; j++) { // do it for every QM atom
       pot[j] = 0.;
       // add potential from MM atoms
@@ -240,6 +244,7 @@ void QMMM_rec::calculate_SR_QM_MM(int variant,
     real r_c = rcoul;
     real big_c = 3. / SQR(r_c);
     real big_k = 3. / r_c;
+#pragma omp parallel for num_threads(qmmm::threadCount(mm_.nrMMatoms)) schedule(static)
     for (int j=0; j<qm_.nrQMatoms; j++) { // do it for every QM atom
       pot[j] = 0.;
       // add potential from MM atoms
@@ -266,6 +271,7 @@ void QMMM_rec::calculate_SR_QM_MM(int variant,
   case eqmmmPME: // QM/MM PME preparation -- short-range QM--MM component (real-space)
   {
     // using fr->ewaldcoeff_q, which has the dimension of 1/distance
+#pragma omp parallel for num_threads(qmmm::threadCount(mm_.nrMMatoms)) schedule(static)
     for (int j=0; j<qm_.nrQMatoms; j++) { // do it for every QM atom
       pot[j] = 0.;
       // add potential from MM atoms
@@ -548,6 +554,7 @@ void QMMM_rec::calculate_LR_QM_MM(const t_commrec *cr,
       pme_qmonly.x[j][ZZ] = qm_.xQM[j][ZZ];
       pme_qmonly.q[j]     = 0.;
   }
+#pragma omp parallel for num_threads(qmmm::threadCount(ne, 1024)) schedule(static)
   for (int j=0; j<ne; j++)
   {
       /* MM atoms -- with charges */
@@ -562,6 +569,7 @@ void QMMM_rec::calculate_LR_QM_MM(const t_commrec *cr,
   /* the AMBER shift belongs to the Hamiltonian only, so the rules of the gradient skip it */
   if (!potShiftFull.empty() && !gradientRules && mmCharges == nullptr)
   {
+#pragma omp parallel for num_threads(qmmm::threadCount(ne, 1024)) schedule(static)
       for (int j=0; j<ne; j++)
       {
           pme_full.q[n + j] += potShiftFull[j];
@@ -827,6 +835,7 @@ void QMMM_rec::calculate_complete_QM_QM(const t_commrec*  cr,
   
   /* short-range corrections */
   std::vector<real> pot_corr(n);
+#pragma omp parallel for num_threads(qmmm::threadCount(n, 32)) schedule(static)
   for (int j=0; j<n; j++)
   {
       /* exclude the interaction of atom j with its own charge density */
@@ -1154,6 +1163,56 @@ static void qmmmAddOuter(matrix w, const rvec x, const rvec f)
     }
 }
 
+/* The gradient of a sum of QM--MM pair terms: pair(j, k, gQM, MMgrad) adds the gradient of
+ *   the pair term (j, k) on QM atom j to gQM[j] and that on MM atom k to MMgrad[k].
+ *   The MM atoms are split among the threads. MMgrad[k] belongs to the
+ *   thread of k, so it gets the same additions in the same order for any number of threads;
+ *   the QM gradients go to buffers of the threads, which are added to partgrad in the order of
+ *   the threads.
+ */
+template<typename Pair>
+static void qmmmGradientOverMM(int n, int ne, rvec* partgrad, rvec* MMgrad, const Pair& pair)
+{
+    const int nth = qmmm::threadCount(ne);
+    if (nth == 1)
+    {
+        for (int j = 0; j < n; j++)
+        {
+            for (int k = 0; k < ne; k++)
+            {
+                pair(j, k, partgrad, MMgrad);
+            }
+        }
+        return;
+    }
+    std::vector<gmx::RVec> buffer(static_cast<size_t>(nth) * n, gmx::RVec(0., 0., 0.));
+#pragma omp parallel for num_threads(nth) schedule(static)
+    for (int t = 0; t < nth; t++)
+    {
+        try
+        {
+            rvec*     gT = gmx::as_rvec_array(buffer.data() + static_cast<size_t>(t) * n);
+            const int k0 = static_cast<int>(int64_t(ne) * t / nth);
+            const int k1 = static_cast<int>(int64_t(ne) * (t + 1) / nth);
+            for (int j = 0; j < n; j++)
+            {
+                for (int k = k0; k < k1; k++)
+                {
+                    pair(j, k, gT, MMgrad);
+                }
+            }
+        }
+        GMX_CATCH_ALL_AND_EXIT_WITH_FATAL_ERROR
+    }
+    for (int j = 0; j < n; j++)
+    {
+        for (int t = 0; t < nth; t++)
+        {
+            rvec_inc(partgrad[j], buffer[static_cast<size_t>(t) * n + j]);
+        }
+    }
+}
+
 void QMMM_rec::gradient_QM_MM(const t_commrec*  cr,
                               t_nrnb*           nrnb,
                               gmx_wallcycle_t   wcycle,
@@ -1237,12 +1296,14 @@ void QMMM_rec::gradient_QM_MM(const t_commrec*  cr,
    * ATOMIC UNITS!
    */
 
+#pragma omp parallel for num_threads(qmmm::threadCount(ne, 1024)) schedule(static)
   for (int j=0; j<ne; j++)
   {
       clear_rvec(MMgrad[j]);
   }
   if (variant == eqmmmPME)
   {
+#pragma omp parallel for num_threads(qmmm::threadCount(ne_full, 1024)) schedule(static)
     for (int j=0; j<ne_full; j++)
     {
       clear_rvec(MMgrad_full[j]);
@@ -1259,14 +1320,13 @@ void QMMM_rec::gradient_QM_MM(const t_commrec*  cr,
       real r_c = r_1 + r_d;
       real big_a =   (5 * r_c - 2 * r_1) / (CUB(r_c) * SQR(r_d));
       real big_b = - (4 * r_c - 2 * r_1) / (CUB(r_c) * CUB(r_d));
-      for (int j=0; j<n; j++) { // do it for every QM atom
-        // add SR potential only from MM atoms in the neighbor list!
-        for (int k=0; k<ne; k++) {
+      qmmmGradientOverMM(n, ne, partgrad, MMgrad, [&](int j, int k, rvec* qmGrad, rvec* mmGrad) {
+          rvec bond;
           // charge scaled down (or zeroed) by the exclusions of the gradient
           const real qMM = qMMsr[k] * scaleOf(j, k);
           if (qMM == 0.)
           {
-              continue;
+              return;
           }
           pbc_dx_qmmm(qm_.box, qm_.xQM[j], mm_.xMM[k], bond);
           real r = norm(bond);
@@ -1274,43 +1334,41 @@ void QMMM_rec::gradient_QM_MM(const t_commrec*  cr,
           if (r < 0.001)
           { // this may occur on the first step of simulation for link atom(s)
               printf("QM/MM PME QM--MM short range exploding for QM=%d, MM=%d. MM charge is %f\n", j+1, k+1, mm_.MMcharges[k]);
-              continue;
+              return;
           }
           if (r < r_1)
           {
               real fscal = - qQM[j] * qMM / CUB(r) * SQR(BOHR2NM);
               svmul(fscal, bond, dgr);
               //printf("SR: QM %1d -- MM %1d:%12.7f%12.7f%12.7f\n", j+1, k+1, dgr[XX], dgr[YY], dgr[ZZ]);
-              rvec_inc(partgrad[j], dgr);
-              rvec_dec(MMgrad[k], dgr);
-              continue;
+              rvec_inc(qmGrad[j], dgr);
+              rvec_dec(mmGrad[k], dgr);
+              return;
           }
           if (r < r_c)
           {
               real fscal = - qQM[j] * qMM / r * (1. / SQR(r)
                            - big_a * SQR(r - r_1) - big_b * CUB(r - r_1)) * SQR(BOHR2NM);
               svmul(fscal, bond, dgr);
-              rvec_inc(partgrad[j], dgr);
-              rvec_dec(MMgrad[k], dgr);
-          	continue;
+              rvec_inc(qmGrad[j], dgr);
+              rvec_dec(mmGrad[k], dgr);
+              return;
           }
           // else ... beyond cutoff+switch, nothing to do
-        } // for k
-      } // for j
+      });
       break;
     }
 
     case eqmmmRFIELD:
     {
       real r_c = rcoul;
-      for (int j=0; j<n; j++) { // do it for every QM atom
-        // add SR potential only from MM atoms in the neighbor list!
-        for (int k=0; k<ne; k++) {
+      qmmmGradientOverMM(n, ne, partgrad, MMgrad, [&](int j, int k, rvec* qmGrad, rvec* mmGrad) {
+          rvec bond;
           // charge scaled down (or zeroed) by the exclusions of the gradient
           const real qMM = qMMsr[k] * scaleOf(j, k);
           if (qMM == 0.)
           {
-              continue;
+              return;
           }
           pbc_dx_qmmm(qm_.box, qm_.xQM[j], mm_.xMM[k], bond);
           real r = norm(bond);
@@ -1318,19 +1376,18 @@ void QMMM_rec::gradient_QM_MM(const t_commrec*  cr,
           if (r < 0.001)
           { // this may occur on the first step of simulation for link atom(s)
               printf("QM/MM PME QM--MM short range exploding for QM=%d, MM=%d. MM charge is %f\n", j+1, k+1, mm_.MMcharges[k]);
-              continue;
+              return;
           }
           if (r < r_c)
           {
               real fscal = - qQM[j] * qMM / r * (1. / SQR(r) - r / CUB(r_c)) * SQR(BOHR2NM);
               svmul(fscal, bond, dgr);
-              rvec_inc(partgrad[j], dgr);
-              rvec_dec(MMgrad[k], dgr);
-              continue;
+              rvec_inc(qmGrad[j], dgr);
+              rvec_dec(mmGrad[k], dgr);
+              return;
           }
           // else ... beyond cutoff, nothing to do
-        } // for k
-      } // for j
+      });
       break;
     }
 
@@ -1338,14 +1395,13 @@ void QMMM_rec::gradient_QM_MM(const t_commrec*  cr,
     {
       real r_c = rcoul;
       real big_c = 3. / SQR(r_c);
-      for (int j=0; j<n; j++) { // do it for every QM atom
-        // add SR potential only from MM atoms in the neighbor list!
-        for (int k=0; k<ne; k++) {
+      qmmmGradientOverMM(n, ne, partgrad, MMgrad, [&](int j, int k, rvec* qmGrad, rvec* mmGrad) {
+          rvec bond;
           // charge scaled down (or zeroed) by the exclusions of the gradient
           const real qMM = qMMsr[k] * scaleOf(j, k);
           if (qMM == 0.)
           {
-              continue;
+              return;
           }
           pbc_dx_qmmm(qm_.box, qm_.xQM[j], mm_.xMM[k], bond);
           real r = norm(bond);
@@ -1353,18 +1409,17 @@ void QMMM_rec::gradient_QM_MM(const t_commrec*  cr,
           if (r < 0.001)
           { // this may occur on the first step of simulation for link atom(s)
               printf("QM/MM PME QM--MM short range exploding for QM=%d, MM=%d. MM charge is %f\n", j+1, k+1, mm_.MMcharges[k]);
-              continue;
+              return;
           }
           if (r < r_c)
           {
               real fscal = - qQM[j] * qMM / r * (1. / SQR(r) + 2. * r / CUB(r_c) - big_c) * SQR(BOHR2NM);
               svmul(fscal, bond, dgr);
-              rvec_inc(partgrad[j], dgr);
-              rvec_dec(MMgrad[k], dgr);
-              continue;
+              rvec_inc(qmGrad[j], dgr);
+              rvec_dec(mmGrad[k], dgr);
+              return;
           }
-        } // for k
-      } // for j
+      });
       break;
     }
 
@@ -1389,6 +1444,7 @@ void QMMM_rec::gradient_QM_MM(const t_commrec*  cr,
            */
           pme_full.q[j]     = qQM[j];
       }
+#pragma omp parallel for num_threads(qmmm::threadCount(ne_full, 1024)) schedule(static)
       for (int j=0; j<ne_full; j++)
       { 
           pme_full.x[n + j][XX] = mm_.xMM_full[j][XX];
@@ -1577,6 +1633,7 @@ void QMMM_rec::gradient_QM_MM(const t_commrec*  cr,
           pme_full.x[j][ZZ] = qm_.xQM[j][ZZ];
           pme_full.q[j]     = qQM[j];
       }
+#pragma omp parallel for num_threads(qmmm::threadCount(ne_full, 1024)) schedule(static)
       for (int k=0; k<ne_full; k++)
       {
           pme_full.x[n + k][XX] = mm_.xMM_full[k][XX];
@@ -1593,6 +1650,7 @@ void QMMM_rec::gradient_QM_MM(const t_commrec*  cr,
                  stepWork, TRUE, TRUE, n, nullptr); // emptyVec);
     //clock_gettime(CLOCK_MONOTONIC, &time2);
     //print_time_difference("PMETIME 5 ", time1, time2);
+#pragma omp parallel for num_threads(qmmm::threadCount(ne_full, 1024)) schedule(static)
       for (int j=0; j<ne_full; j++)
       {
           MMgrad_full[j][XX] = - qMMfull[j] * pme_full.f[n + j][XX] / HARTREE_BOHR2MD;
@@ -1674,16 +1732,19 @@ void QMMM_rec::gradient_QM_MM(const t_commrec*  cr,
       /* (5) QM--MM short-range gradient on both QM and MM atoms
        *       - only consider MM atoms on the neighbor list!
        */
-      for (int j=0; j<n; j++) {
-        clear_rvec(grad_add[j]);
-        for (int k=0; k<ne; k++) { // do it for every QM atom
+      for (int j = 0; j < n; ++j)
+      {
+          clear_rvec(grad_add[j]);
+      }
+      qmmmGradientOverMM(n, ne, grad_add, MMgrad, [&](int j, int k, rvec* qmGrad, rvec* mmGrad) {
+          rvec bond;
           pbc_dx_qmmm(qm_.box, qm_.xQM[j], mm_.xMM[k], bond);
           real r = norm(bond);
           rvec dgr;
           if (r < 0.001)
           { // this may occur on the first step of simulation for link atom(s)
               printf("QM/MM PME QM--MM short range exploding for QM=%d, MM=%d. MM charge is %f\n", j+1, k+1, mm_.MMcharges[k]);
-              continue;
+              return;
           }
           const real s = scaleOf(j, k);
           if (r < rcoul)
@@ -1692,8 +1753,8 @@ void QMMM_rec::gradient_QM_MM(const t_commrec*  cr,
                            (- gmx_erfc(ewaldcoeff_q * r) / r
                             - M_2_SQRTPI * ewaldcoeff_q * exp(-SQR(ewaldcoeff_q * r))) * SQR(BOHR2NM);
               svmul(fscal, bond, dgr);
-              rvec_inc(grad_add[j], dgr);
-              rvec_dec(MMgrad[k], dgr);
+              rvec_inc(qmGrad[j], dgr);
+              rvec_dec(mmGrad[k], dgr);
           }
           if (s != 1.)
           {
@@ -1707,11 +1768,10 @@ void QMMM_rec::gradient_QM_MM(const t_commrec*  cr,
                            (gmx_erf(ewaldcoeff_q * r) / r
                             - M_2_SQRTPI * ewaldcoeff_q * exp(-SQR(ewaldcoeff_q * r))) * SQR(BOHR2NM);
               svmul(fscal, bond, dgr);
-              rvec_inc(grad_add[j], dgr);
-              rvec_dec(MMgrad[k], dgr);
+              rvec_inc(qmGrad[j], dgr);
+              rvec_dec(mmGrad[k], dgr);
           }
-        }
-      }
+      });
 
    // printf("================================\n");
    // for (int i=0; i<n; i++)

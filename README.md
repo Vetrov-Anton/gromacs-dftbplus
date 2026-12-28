@@ -49,6 +49,15 @@ This example assumes a neutral singlet. `QMmethod` and `QMbasis` are required
 by the GROMACS input parser; DFTB+ reads the electronic-structure settings from
 `dftb_in.hsd`. Its `Charge` must agree with `QMcharge` in the `.mdp`.
 
+### DFTB+ and BLAS threads on Linux
+
+With a shared Intel MKL or OpenBLAS backend, `gmx mdrun -ntomp N` sets the
+OpenMP thread count for DFTB+ and the BLAS thread limit to N. An automatic
+thread count follows the PP team selected by mdrun. The runtime settings
+override `MKL_NUM_THREADS` and `OPENBLAS_NUM_THREADS`. Check the
+`QM/MM threads:` lines at startup for the values reported by the libraries.
+Small matrix operations may use fewer threads.
+
 ### Preprocessing and dynamics
 
 The two topology settings are read by **`grompp`** and stored in the `.tpr`:
@@ -212,13 +221,11 @@ and Lennard–Jones schemes and stores the resulting topology in the `.tpr`;
 correction together. `off` disables both. The PME QM-image energy normalization
 is independent of this switch.
 
-The response is obtained from two additional SCC calculations at the current
-geometry. Compute the response coefficients $\Delta V_A$ from the unperturbed
-solution, hold them fixed, and use the probe potentials
-
-$$
-\varphi_A^{\mathrm{pol}}\pm\varepsilon\Delta V_A.
-$$
+Set `GMX_QMMM_RESPONSE_METHOD` to `central` (default) or `forward`.
+Both methods hold the response coefficients $\Delta V_A$ fixed at the
+unperturbed SCC solution. At the current geometry they probe the potentials
+$\varphi_A^{\mathrm{pol}}+\varepsilon\Delta V_A$ and, for the central method,
+$\varphi_A^{\mathrm{pol}}-\varepsilon\Delta V_A$.
 
 Here, $\varphi_A^{\mathrm{pol}}$ is the original polarizing potential. With
 charges retained on all QM centers, $\Delta V_A$ is the difference between
@@ -230,7 +237,10 @@ converged perturbed polarizing functional, the charge-response contribution is
 $$
 r_i=\sum_A\Delta V_A\frac{dq_A^{\mathrm{QM}}}{dR_i}
 =\left.\frac{\partial g_i}{\partial\varepsilon}\right|_{\varepsilon=0}
-\simeq\frac{g_i(+\varepsilon)-g_i(-\varepsilon)}{2\varepsilon}.
+\simeq\begin{cases}
+\dfrac{g_i(+\varepsilon)-g_i(-\varepsilon)}{2\varepsilon} & \text{central},\\
+\dfrac{g_i(+\varepsilon)-g_i(0)}{\varepsilon} & \text{forward}.
+\end{cases}
 $$
 
 The derivative $dq_A^{\mathrm{QM}}/dR_i$ describes how the converged SCC charge
@@ -245,7 +255,23 @@ where $G_i^{(0)}$ contains the explicit coordinate derivatives of the corrected
 energy with the QM charges held fixed.
 
 `GMX_QMMM_RESPONSE_EPS` sets the dimensionless amplitude $\varepsilon$
-(default `1e-3`).
+(default `1e-3` for both methods). The central formula uses two extra SCC
+calculations per nonzero correction and has second-order truncation error.
+The forward formula uses one extra SCC calculation and has first-order error.
+It reuses the unperturbed DFTB+ gradient and charges and evaluates the
+electrostatic part of $g(0)$ with the potential scheme, including the PME
+virial. Decreasing the step amplifies SCC noise. Check force convergence
+with a tight `SCCTolerance` before selecting a smaller step.
+
+For example, to use the forward formula with a correction at every step:
+
+```bash
+GMX_QMMM_RESPONSE=on GMX_QMMM_RESPONSE_METHOD=forward GMX_QMMM_RESPONSE_EPS=1e-4 \
+GMX_QMMM_GRAD_EXCL=3 GMX_QMMM_CORR_STRIDE=1 gmx mdrun -ntomp 4
+```
+
+The method only selects the derivative when response is enabled. It does
+not enable response for `GMX_QMMM_GRAD_EXCL=pot`.
 
 ### Settings
 
@@ -263,6 +289,7 @@ from the defaults compiled into the code; override them with
 | `GMX_QMMM_GRAD_LA` | `mdrun` | `MM1` | `MM1` |
 | `GMX_QMMM_FUDGE_QQ` | `mdrun` | Force-field `fudgeQQ` | Unset |
 | `GMX_QMMM_RESPONSE` | `mdrun` | `on` | `on` |
+| `GMX_QMMM_RESPONSE_METHOD` | `mdrun` | `central` | Unset |
 | `GMX_QMMM_RESPONSE_EPS` | `mdrun` | `1e-3` | Unset |
 | `GMX_QMMM_CORR_STRIDE` | `mdrun` | `1` | `1` |
 | `GMX_QMMM_REPORTS` | Both | Enabled | Unset |

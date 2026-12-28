@@ -326,7 +326,7 @@ if (GMX_QMMM_DFTBPLUS)
     # DFTB+ dependency - not only the gmx/mdrun executables.
     list(APPEND CMAKE_PREFIX_PATH ${GMX_QMMM_DFTBPLUS_LIB})
     find_package(DftbPlus CONFIG REQUIRED)
-    target_link_libraries(libgromacs PRIVATE DftbPlus::DftbPlus)
+    target_link_libraries(libgromacs PRIVATE DftbPlus::DftbPlus ${CMAKE_DL_LIBS})
 endif()
 if (GMX_OPENMP)
     target_link_libraries(libgromacs PUBLIC OpenMP::OpenMP_CXX)

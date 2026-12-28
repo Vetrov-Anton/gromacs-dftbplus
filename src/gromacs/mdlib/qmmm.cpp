@@ -38,6 +38,7 @@
 #include "gmxpre.h"
 
 #include "qmmm.h"
+#include "qmmm_threading.h"
 
 #include "config.h"
 
@@ -180,7 +181,8 @@ void QMMM_rec::update_QMMM_coord(const t_commrec*  cr,
     QMMM_QMrec& qm_ = qm[0];
     QMMM_MMrec& mm_ = mm[0];
     real rcut = qm_.rcoulomb > 0.1 ? qm_.rcoulomb : 999999.; // infinity
-    std::vector<bool> isCurrentMMatom;
+    // Each thread writes a separate byte. vector<bool> packs flags into shared words.
+    std::vector<unsigned char> isCurrentMMatom;
     isCurrentMMatom.resize(mm_.nrMMatoms_nbl);
 
     // shift the QM atoms into the central box
@@ -234,6 +236,7 @@ void QMMM_rec::update_QMMM_coord(const t_commrec*  cr,
     // find those that are within electrostatics cut-off.
     // For the cutoff, use the value "rcut"
     int nrMMatoms = 0;
+#pragma omp parallel for num_threads(qmmm::threadCount(mm_.nrMMatoms_nbl, 512)) schedule(static) reduction(+:nrMMatoms)
     for (int i = 0; i < mm_.nrMMatoms_nbl; i++)
     {
 	    isCurrentMMatom[i] = false;
@@ -293,6 +296,7 @@ void QMMM_rec::update_QMMM_coord(const t_commrec*  cr,
  //     printf("SHIFT %2d: %7.3f %7.3f %7.3f\n", a,
  //     fr->shift_vec[a][XX], fr->shift_vec[a][YY], fr->shift_vec[a][ZZ]);
 
+#pragma omp parallel for num_threads(qmmm::threadCount(mm_.nrMMatoms, 1024)) schedule(static)
     for (int ind = 0; ind < mm_.nrMMatoms; ind++)
     {
         rvec_sub(x[mm_.indexMM[ind]], shift_vec[mm_.shiftMM[ind]], mm_.xMM[ind]);
@@ -305,6 +309,7 @@ void QMMM_rec::update_QMMM_coord(const t_commrec*  cr,
     //   It might break the calculation of the surface correction in the Ewald sum.
     if (GMX_QMMM_DFTBPLUS)
     {
+#pragma omp parallel for num_threads(qmmm::threadCount(mm_.nrMMatoms_full, 1024)) schedule(static)
         for (int i = 0; i < mm_.nrMMatoms_full; i++)
         {
             copy_rvec(x[mm_.indexMM_full[i]], mm_.xMM_full[i]);
@@ -1253,8 +1258,8 @@ void QMMM_rec::init_QMMM_exclusions(const gmx_mtop_t* mtop, const t_forcerec* fr
      *     on  -- the QM--MM electrostatics of the energy is rebuilt with the rules of the
      *            gradient (energy_correction()), and the forces get the response of the
      *            Mulliken charges to the difference of the two potentials, dV * dq/dR, which
-     *            makes them the gradient of that energy. The response is a central finite
-     *            difference, two extra DFTB+ calculations per step, and is skipped when the
+     *            makes them the gradient of that energy. The finite difference takes one (forward)
+     *            or two (central) extra SCC calculations and is skipped when the
      *            two sets of rules coincide, which makes both corrections zero anyway;
      *     off -- both are left out, i.e. the energy follows the rules of the QM Hamiltonian
      *            and the forces those of the gradient, as the code did before either existed.
@@ -1292,6 +1297,21 @@ void QMMM_rec::init_QMMM_exclusions(const gmx_mtop_t* mtop, const t_forcerec* fr
                              "Unset GMX_QMMM_GRAD_LA or use GMX_QMMM_GRAD_LA=none.");
         }
         gradLa = GradLa::Full;
+    }
+    if ((env = getenv("GMX_QMMM_RESPONSE_METHOD")) != nullptr)
+    {
+        if (gmx_strcasecmp(env, "central") == 0)
+        {
+            responseMethod = ResponseMethod::Central;
+        }
+        else if (gmx_strcasecmp(env, "forward") == 0)
+        {
+            responseMethod = ResponseMethod::Forward;
+        }
+        else
+        {
+            gmx_fatal(FARGS, "GMX_QMMM_RESPONSE_METHOD must be central or forward, but it is '%s'.", env);
+        }
     }
     if ((env = getenv("GMX_QMMM_RESPONSE_EPS")) != nullptr)
     {
@@ -1894,10 +1914,12 @@ void QMMM_rec::init_QMMM_exclusions(const gmx_mtop_t* mtop, const t_forcerec* fr
                 "QM/MM energy and forces (GMX_QMMM_RESPONSE = on): the QM--MM electrostatics of the\n"
                 "  reported energy follows the rules of the gradient, and the forces carry the response\n"
                 "  of the Mulliken charges to the difference of the two potentials, which makes them the\n"
-                "  gradient of that energy. Central finite difference, GMX_QMMM_RESPONSE_EPS = %g -- two\n"
-                "  extra DFTB+ calculations per step whenever the rules of the potential and of the\n"
-                "  gradient differ. Use a tight SCCTolerance, 1e-8 or below.\n",
-                responseEps);
+                "  gradient of that energy. GMX_QMMM_RESPONSE_METHOD = %s, GMX_QMMM_RESPONSE_EPS = %g.\n"
+                "  %s per nonzero response correction. Use a tight SCCTolerance (1e-8 or below).\n",
+                responseMethod == ResponseMethod::Forward ? "forward" : "central",
+                responseEps,
+                responseMethod == ResponseMethod::Forward ? "One extra DFTB+ calculation"
+                                                          : "Two extra DFTB+ calculations");
         if (gradLa == GradLa::Exclude)
         {
             fprintf(stdout,
@@ -1978,7 +2000,7 @@ void QMMM_rec::init_correction_stride(const t_inputrec* ir)
     fprintf(stdout,
             "QM/MM boundary correction every %d steps (GMX_QMMM_CORR_STRIDE): the energy of the QM\n"
             "  Hamiltonian and its forces in every step, the correction of the energy and the\n"
-            "  response of the charges (two extra DFTB+ calculations) every %d steps, applied\n"
+            "  response of the charges every %d steps, applied\n"
             "  as an impulse of %d times its force (r-RESPA).\n",
             corrStride, corrStride, corrStride);
 
@@ -2003,7 +2025,7 @@ void QMMM_rec::init_correction_stride(const t_inputrec* ir)
         fprintf(stdout,
                 "NOTE: %s not a multiple of GMX_QMMM_CORR_STRIDE = %d. The correction is computed\n"
                 "      also in the steps that need the energy or the virial; this is correct, but\n"
-                "      costs two extra DFTB+ calculations in each of them.\n",
+                "      incurs the response cost on each of those steps.\n",
                 gmx::joinStrings(notMultiple, ", ").c_str(), corrStride);
     }
 }
@@ -2175,6 +2197,7 @@ void QMMM_rec::update_QMMMrec_dftb(const t_commrec*  cr,
     //   in a system treated with particle--mesh Ewald.
     rvec crd;
     rvec_sub(x[qm_.indexQM[0]], shift_vec[qm_.shiftQM[0]], crd);
+#pragma omp parallel for num_threads(qmmm::threadCount(mm_.nrMMatoms_full, 1024)) schedule(static)
     for (int i=0; i<mm_.nrMMatoms_full; i++) {
         rvec dx;
         mm_.shiftMM_full[i] = pbc_dx_aiuc(&pbc, crd, x[mm_.indexMM_full[i]], dx);
@@ -2191,6 +2214,7 @@ void QMMM_rec::update_QMMMrec_dftb(const t_commrec*  cr,
  //     mm_.shiftMM[i] = is;
  // }
 
+#pragma omp parallel for num_threads(qmmm::threadCount(mm_.nrMMatoms_full, 1024)) schedule(static)
     for (int i = 0; i < mm_.nrMMatoms_full; i++) // no free energy yet
     {
         mm_.MMcharges_full[i] = md->chargeA[mm_.indexMM_full[i]] * mm_.scalefactor;
@@ -2468,6 +2492,7 @@ real QMMM_rec::calculate_QMMM(const t_commrec*      cr,
             }
          // printf("F[%5d] = %8.2f %8.2f %8.2f\n", qm_->indexQM[i], forces[i][0], forces[i][1], forces[i][2]);
         }
+#pragma omp parallel for num_threads(qmmm::threadCount(mm_->nrMMatoms, 1024)) schedule(static)
         for (int i = 0; i < mm_->nrMMatoms; i++)
         {
             for (int j = 0; j < DIM; j++)
@@ -2479,6 +2504,7 @@ real QMMM_rec::calculate_QMMM(const t_commrec*      cr,
          //   printf("F_MM[%5d] = %8.2f %8.2f %8.2f\n", mm_->indexMM[i],
          //     forces[qm_->nrQMatoms+i][0], forces[qm_->nrQMatoms+i][1], forces[qm_->nrQMatoms+i][2]);
         }
+#pragma omp parallel for num_threads(qmmm::threadCount(mm_->nrMMatoms_full, 1024)) schedule(static)
         for (int i = 0; i < mm_->nrMMatoms_full; i++)
         {
             for (int j = 0; j < DIM; j++)
