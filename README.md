@@ -17,18 +17,27 @@ The energy and force corrections account for the difference between them.
 
 ### Container build
 
-The [Apptainer/Singularity recipe](Install_gmx_dftb_plumed_torch.def) builds
-GROMACS 2021.7 from this repository's `main` branch, DFTB+ 25.1, PLUMED 2.9.5,
-and libtorch 1.13.1 on Ubuntu 24.04. GROMACS is compiled in double precision,
-with MPI and OpenMP, without GPU support. DFTB+ is built as a shared library
-with the C API, tblite, and s-dftd3. PLUMED uses the `gromacs-2021.7` patch
-and runtime linking.
+On x86-64 Linux, download the [Apptainer definition](Install_gmx_dftb_plumed_torch.def)
+and build the image from the main branch. The image records the GROMACS commit
+in `/opt/gromacs-commit.txt`.
 
 ```bash
 wget https://raw.githubusercontent.com/Vetrov-Anton/gromacs-dftbplus/main/Install_gmx_dftb_plumed_torch.def
-apptainer build --fakeroot gmx_dftbplus.sif Install_gmx_dftb_plumed_torch.def
-apptainer exec gmx_dftbplus.sif gmx --version
+sudo apptainer build gmx-mkl.sif Install_gmx_dftb_plumed_torch.def
+apptainer exec gmx-mkl.sif gmx --version
 ```
+
+The recipe builds GROMACS 2021.7 in double precision with MPI, OpenMP and
+system FFTW3, DFTB+ 25.1 with OpenMP, and PLUMED 2.9.5 with CPU LibTorch 1.13.1.
+Change `NJOBS=12` in the definition to adjust build parallelism. GROMACS
+selects SIMD for the build CPU. Both GROMACS and DFTB+ use GNU-threaded LP64
+MKL. The image enables the MKL dispatch override on AMD and Hygon processors.
+Use `--env MKL_VENDOR_OVERRIDE=off` to disable it for a run.
+
+The runtime PLUMED patch uses `PLUMED_LOAD_NAMESPACE=LOCAL` in this image.
+This keeps the MKL symbols bundled in libtorch private to PLUMED when DFTB+
+loads its CPU-specific MKL kernels. For an earlier image, pass
+`--env PLUMED_LOAD_NAMESPACE=LOCAL` to `apptainer exec` when using `-plumed`.
 
 For input preparation, see [QMMMtools](https://github.com/Vetrov-Anton/QMMMtools).
 
@@ -66,7 +75,7 @@ The two topology settings are read by **`grompp`** and stored in the `.tpr`:
 apptainer exec \
     --env GMX_QMMM_BONDED_SCHEME=classic \
     --env GMX_QMMM_LJ_SCHEME=forcefield \
-    gmx_dftbplus.sif \
+    gmx-mkl.sif \
     gmx grompp -f qm.mdp -c qm.gro -p qm.top -n qm.ndx -o qm.tpr
 ```
 
@@ -83,7 +92,7 @@ apptainer exec \
     --env GMX_QMMM_GRAD_LA=MM1 \
     --env GMX_QMMM_RESPONSE=on \
     --env GMX_QMMM_CORR_STRIDE=1 \
-    gmx_dftbplus.sif \
+    gmx-mkl.sif \
     gmx mdrun -s qm.tpr -deffnm qm -ntomp 4
 ```
 
@@ -221,7 +230,8 @@ and Lennard–Jones schemes and stores the resulting topology in the `.tpr`;
 correction together. `off` disables both. The PME QM-image energy normalization
 is independent of this switch.
 
-Set `GMX_QMMM_RESPONSE_METHOD` to `central` (default) or `forward`.
+The image sets `GMX_QMMM_RESPONSE_METHOD=forward`. When the variable is
+unset, `mdrun` uses `central`.
 Both methods hold the response coefficients $\Delta V_A$ fixed at the
 unperturbed SCC solution. At the current geometry they probe the potentials
 $\varphi_A^{\mathrm{pol}}+\varepsilon\Delta V_A$ and, for the central method,
@@ -255,7 +265,8 @@ where $G_i^{(0)}$ contains the explicit coordinate derivatives of the corrected
 energy with the QM charges held fixed.
 
 `GMX_QMMM_RESPONSE_EPS` sets the dimensionless amplitude $\varepsilon$
-(default `1e-3` for both methods). The central formula uses two extra SCC
+for both methods. The image sets `1e-2`; the code uses `1e-3` when the variable
+is unset. The central formula uses two extra SCC
 calculations per nonzero correction and has second-order truncation error.
 The forward formula uses one extra SCC calculation and has first-order error.
 It reuses the unperturbed DFTB+ gradient and charges and evaluates the
@@ -266,7 +277,7 @@ with a tight `SCCTolerance` before selecting a smaller step.
 For example, to use the forward formula with a correction at every step:
 
 ```bash
-GMX_QMMM_RESPONSE=on GMX_QMMM_RESPONSE_METHOD=forward GMX_QMMM_RESPONSE_EPS=1e-4 \
+GMX_QMMM_RESPONSE=on GMX_QMMM_RESPONSE_METHOD=forward GMX_QMMM_RESPONSE_EPS=1e-2 \
 GMX_QMMM_GRAD_EXCL=3 GMX_QMMM_CORR_STRIDE=1 gmx mdrun -ntomp 4
 ```
 
@@ -289,8 +300,8 @@ from the defaults compiled into the code; override them with
 | `GMX_QMMM_GRAD_LA` | `mdrun` | `MM1` | `MM1` |
 | `GMX_QMMM_FUDGE_QQ` | `mdrun` | Force-field `fudgeQQ` | Unset |
 | `GMX_QMMM_RESPONSE` | `mdrun` | `on` | `on` |
-| `GMX_QMMM_RESPONSE_METHOD` | `mdrun` | `central` | Unset |
-| `GMX_QMMM_RESPONSE_EPS` | `mdrun` | `1e-3` | Unset |
+| `GMX_QMMM_RESPONSE_METHOD` | `mdrun` | `central` | `forward` |
+| `GMX_QMMM_RESPONSE_EPS` | `mdrun` | `1e-3` | `1e-2` |
 | `GMX_QMMM_CORR_STRIDE` | `mdrun` | `1` | `1` |
 | `GMX_QMMM_REPORTS` | Both | Enabled | Unset |
 | `GMX_QMMM_TOPOLOGY_REPORT` | `grompp` | `qmmm_topology_report.txt` | Unset |
