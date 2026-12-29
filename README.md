@@ -230,8 +230,7 @@ and Lennard–Jones schemes and stores the resulting topology in the `.tpr`;
 correction together. `off` disables both. The PME QM-image energy normalization
 is independent of this switch.
 
-The image sets `GMX_QMMM_RESPONSE_METHOD=forward`. When the variable is
-unset, `mdrun` uses `central`.
+`GMX_QMMM_RESPONSE_METHOD` defaults to `forward`. Set it to `central` for the two-sided formula.
 Both methods hold the response coefficients $\Delta V_A$ fixed at the
 unperturbed SCC solution. At the current geometry they probe the potentials
 $\varphi_A^{\mathrm{pol}}+\varepsilon\Delta V_A$ and, for the central method,
@@ -265,8 +264,7 @@ where $G_i^{(0)}$ contains the explicit coordinate derivatives of the corrected
 energy with the QM charges held fixed.
 
 `GMX_QMMM_RESPONSE_EPS` sets the dimensionless amplitude $\varepsilon$
-for both methods. The image sets `1e-2`; the code uses `1e-3` when the variable
-is unset. The central formula uses two extra SCC
+for both methods and defaults to `1e-2`. The central formula uses two extra SCC
 calculations per nonzero correction and has second-order truncation error.
 The forward formula uses one extra SCC calculation and has first-order error.
 It reuses the unperturbed DFTB+ gradient and charges and evaluates the
@@ -300,8 +298,8 @@ from the defaults compiled into the code; override them with
 | `GMX_QMMM_GRAD_LA` | `mdrun` | `MM1` | `MM1` |
 | `GMX_QMMM_FUDGE_QQ` | `mdrun` | Force-field `fudgeQQ` | Unset |
 | `GMX_QMMM_RESPONSE` | `mdrun` | `on` | `on` |
-| `GMX_QMMM_RESPONSE_METHOD` | `mdrun` | `central` | `forward` |
-| `GMX_QMMM_RESPONSE_EPS` | `mdrun` | `1e-3` | `1e-2` |
+| `GMX_QMMM_RESPONSE_METHOD` | `mdrun` | `forward` | `forward` |
+| `GMX_QMMM_RESPONSE_EPS` | `mdrun` | `1e-2` | `1e-2` |
 | `GMX_QMMM_CORR_STRIDE` | `mdrun` | `1` | `1` |
 | `GMX_QMMM_REPORTS` | Both | Enabled | Unset |
 | `GMX_QMMM_TOPOLOGY_REPORT` | `grompp` | `qmmm_topology_report.txt` | Unset |

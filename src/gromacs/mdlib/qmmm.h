@@ -426,9 +426,9 @@ public:
         Central,
         Forward
     };
-    ResponseMethod responseMethod = ResponseMethod::Central;
+    ResponseMethod responseMethod = ResponseMethod::Forward;
     bool   responseCorrection = true;
-    double responseEps        = 1e-3;
+    double responseEps        = 1e-2;
 
     // Virial of the QM/MM forces. These forces live in a buffer of their own, so their
     //   virial has to be supplied here rather than through the single sum over the shift

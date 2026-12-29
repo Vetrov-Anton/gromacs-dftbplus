@@ -14,12 +14,12 @@ env.update(OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', GMX_DFTB_CHARGES='1',
            GMX_DFTB_QMMM_GRAD='1', GMX_DFTB_QMMM_GRAD_FULL='1', GMX_DFTB_ENERGY_CORR='1')
 
 def run(name, scheme='none', excl='3', la=None, response=None, version='build', error=None,
-        frame=None, variant='1', threads=1, method=None):
+        frame=None, variant='1', threads=1, method=None, eps=None):
     d = tests/name
     d.mkdir()
     (d/'dftb_in.hsd').write_text((inputs/'dftb_in.hsd').read_text().replace('../../sk/',str(root/'sk')+'/'))
     options = dict(VARIANT=variant, POT_SCHEME=scheme, GRAD_EXCL=excl, GRAD_LA=la, RESPONSE=response,
-                   RESPONSE_METHOD=method)
+                   RESPONSE_METHOD=method, RESPONSE_EPS=eps)
     flags = {'GMX_QMMM_'+k:v for k,v in options.items() if v is not None}
     cmd = [root/version/'bin/gmx','mdrun','-s',inputs/'sp.tpr','-deffnm','run','-ntomp',str(threads),
            '-notunepme','-nsteps','0']
@@ -97,8 +97,11 @@ if sys.argv[2:] == ['--response-method']:
     run('invalid', 'CS', method='wrong', error='must be central or forward')
     default = run('default', 'CS')
     central = run('central', 'CS', method='central')
-    same(default, central)
-    forward = run('forward', 'CS', method='forward')
+    forward = run('forward', 'CS', method='forward', eps='1e-2')
+    same(default, forward)
+    assert 'GMX_QMMM_RESPONSE_METHOD = forward, GMX_QMMM_RESPONSE_EPS = 0.01.' in (default/'out').read_text()
+    old = run('old_defaults', 'CS', method='central', eps='1e-3')
+    assert 'GMX_QMMM_RESPONSE_METHOD = central, GMX_QMMM_RESPONSE_EPS = 0.001.' in (old/'out').read_text()
     for d, method, count in [(central, 'central', 3), (forward, 'forward', 2)]:
         assert 'GMX_QMMM_RESPONSE_METHOD = ' + method in (d/'out').read_text()
         assert (d/'dftb_in.out').read_text().count('iSCC') == count
@@ -114,11 +117,12 @@ if sys.argv[2:] == ['--openmp']:
     # serial/ contains the stage-one binary and libgromacs built with the same options.
     modes = [(scheme,'pot',None,str(v)) for scheme in ('none','RC','RCD','CS','AMBER') for v in range(1,5)]
     modes.extend(('CS',excl,la,'1') for excl in ('0','1','2','3','BONDED') for la in ('none','MM1','QM1','exclude'))
+    legacy = dict(method='central', eps='1e-3')
     for scheme,excl,la,v in modes:
         name = '_'.join([scheme,excl,la or 'auto',v])
-        ref = run(name+'_serial',scheme,excl,la,version='serial',variant=v)
+        ref = run(name+'_serial',scheme,excl,la,version='serial',variant=v,**legacy)
         for nt in (1, 2, 4):
-            d = run(name+'_'+str(nt),scheme,excl,la,variant=v,threads=nt)
+            d = run(name+'_'+str(nt),scheme,excl,la,variant=v,threads=nt,**legacy)
             de = abs(energy(d)-energy(ref))
             f, fref = forces(d), forces(ref)
             assert len(f) == len(fref)
@@ -128,7 +132,7 @@ if sys.argv[2:] == ['--openmp']:
     sys.exit(0)
 
 for la in ('MM1','QM1','exclude'):
-    same(run('ref_'+la,'CS','3',la,version='baseline'),run('new_'+la,'CS','3',la))
+    same(run('ref_'+la,'CS','3',la,version='baseline'),run('new_'+la,'CS','3',la,method='central',eps='1e-3'))
 same(run('ref_off','RCD','BONDED','QM1','off','baseline'),run('new_off','RCD','BONDED','QM1','off'))
 same(run('unit','none','0','none'),run('all_none','none','pot'))
 run('bad_response','CS','pot',response='on',error='GMX_QMMM_RESPONSE=off')
