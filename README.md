@@ -15,11 +15,7 @@ The energy and force corrections account for the difference between them.
 
 ## 2. Quick start
 
-### Container build
-
-On x86-64 Linux, download the [Apptainer definition](Install_gmx_dftb_plumed_torch.def)
-and build the image from the main branch. The image records the GROMACS commit
-in `/opt/gromacs-commit.txt`.
+### Build on x86-64 Linux
 
 ```bash
 wget https://raw.githubusercontent.com/Vetrov-Anton/gromacs-dftbplus/main/Install_gmx_dftb_plumed_torch.def
@@ -27,23 +23,12 @@ sudo apptainer build gmx-mkl.sif Install_gmx_dftb_plumed_torch.def
 apptainer exec gmx-mkl.sif gmx --version
 ```
 
-The recipe builds GROMACS 2021.7 in double precision with MPI, OpenMP and
-system FFTW3, DFTB+ 25.1 with OpenMP, and PLUMED 2.9.5 with CPU LibTorch 1.13.1.
-Change `NJOBS=12` in the definition to adjust build parallelism. GROMACS
-selects SIMD for the build CPU. Both GROMACS and DFTB+ use GNU-threaded LP64
-MKL. The image enables the MKL dispatch override on AMD and Hygon processors.
-Use `--env MKL_VENDOR_OVERRIDE=off` to disable it for a run.
+The recipe builds double-precision GROMACS from `main` with DFTB+, MKL and PLUMED.
+See `/opt/gromacs-commit.txt` for the exact revision.
 
-The runtime PLUMED patch uses `PLUMED_LOAD_NAMESPACE=LOCAL` in this image.
-This keeps the MKL symbols bundled in libtorch private to PLUMED when DFTB+
-loads its CPU-specific MKL kernels. For an earlier image, pass
-`--env PLUMED_LOAD_NAMESPACE=LOCAL` to `apptainer exec` when using `-plumed`.
+### Run QM/MM
 
-For input preparation, see [QMMMtools](https://github.com/Vetrov-Anton/QMMMtools).
-
-### Input settings
-
-Enable the existing GROMACS QM/MM interface in an otherwise complete `.mdp`:
+For a neutral singlet, add these lines to your `.mdp`:
 
 ```ini
 QMMM      = yes
@@ -54,50 +39,17 @@ QMcharge  = 0
 QMmult    = 1
 ```
 
-This example assumes a neutral singlet. `QMmethod` and `QMbasis` are required
-by the GROMACS input parser; DFTB+ reads the electronic-structure settings from
-`dftb_in.hsd`. Its `Charge` must agree with `QMcharge` in the `.mdp`.
-
-### DFTB+ and BLAS threads on Linux
-
-With a shared Intel MKL or OpenBLAS backend, `gmx mdrun -ntomp N` sets the
-OpenMP thread count for DFTB+ and the BLAS thread limit to N. An automatic
-thread count follows the PP team selected by mdrun. The runtime settings
-override `MKL_NUM_THREADS` and `OPENBLAS_NUM_THREADS`. Check the
-`QM/MM threads:` lines at startup for the values reported by the libraries.
-Small matrix operations may use fewer threads.
-
-### Preprocessing and dynamics
-
-The two topology settings are read by **`grompp`** and stored in the `.tpr`:
+GROMACS requires `QMmethod` and `QMbasis`. Set the electronic structure in
+`dftb_in.hsd` and match its `Charge` to `QMcharge`. See [QMMMtools](https://github.com/Vetrov-Anton/QMMMtools) for input preparation.
 
 ```bash
-apptainer exec \
-    --env GMX_QMMM_BONDED_SCHEME=classic \
-    --env GMX_QMMM_LJ_SCHEME=forcefield \
-    gmx-mkl.sif \
-    gmx grompp -f qm.mdp -c qm.gro -p qm.top -n qm.ndx -o qm.tpr
+apptainer exec gmx-mkl.sif gmx grompp -f qm.mdp -c qm.gro -p qm.top -n qm.ndx -o qm.tpr
+apptainer exec gmx-mkl.sif gmx mdrun -s qm.tpr -deffnm qm -ntomp 4
 ```
 
-Select the external potential, electrostatic exclusions, and corrections for
-**`mdrun`**. This example uses PME, CS redistribution, 1–2/1–3 exclusions,
-1–4 scaling, and link-atom rules counted from the boundary MM atom:
-
-```bash
-apptainer exec \
-    --env OMP_NUM_THREADS=4 \
-    --env GMX_QMMM_VARIANT=1 \
-    --env GMX_QMMM_POT_SCHEME=CS \
-    --env GMX_QMMM_GRAD_EXCL=3 \
-    --env GMX_QMMM_GRAD_LA=MM1 \
-    --env GMX_QMMM_RESPONSE=on \
-    --env GMX_QMMM_CORR_STRIDE=1 \
-    gmx-mkl.sif \
-    gmx mdrun -s qm.tpr -deffnm qm -ntomp 4
-```
-
-Changing the bonded or LJ scheme requires a new `grompp` run. These choices
-are stored in the `.tpr` and cannot be changed by setting variables for `mdrun`.
+The image defaults to CS redistribution and forward response. Set `-ntomp`
+for GROMACS, DFTB+ and MKL. Rerun `grompp` after changing the bonded or LJ
+scheme. See [section 4](#4-implementation-and-environment-variables) for runtime options.
 
 ## 3. Theoretical basis
 
